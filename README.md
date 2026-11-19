@@ -124,16 +124,35 @@ voice.
 ./build/v2m_live --mpe --lookahead 30  # MPE output, less delay
 ```
 
-`tools/sing_to_synth.sh` is an end-to-end harness for the companion
-[synthUI / Mirage](https://github.com/yedidiaSch/Mirage) project. It builds everything,
-starts the bridge, launches the synth, verifies the MIDI link and reports
-PASS or FAIL:
+#### Test environment: sing into a reference synth
+`tools/sing_to_synth.sh` builds everything, starts the bridge, launches a synth,
+checks the MIDI link and reports PASS or FAIL. The default synth is
+**Surge XT**, a free, open-source reference synth with full MPE support.
+`tools/install_surge.sh` installs it per user (no sudo) from the official
+`.deb`, verifies its checksum, and links the VST3 into `~/.vst3`.
 
 ```bash
-tools/sing_to_synth.sh demo     # automated test: demo phrase -> synth (you hear it), PASS/FAIL
-tools/sing_to_synth.sh live     # put on earphones and sing; Ctrl+C to stop
-tools/sing_to_synth.sh wav take.wav
+tools/sing_to_synth.sh demo                         # closed-loop test (see below)
+tools/sing_to_synth.sh live                         # put on earphones and sing (MPE, "Baritonosaurus Saxus")
+tools/sing_to_synth.sh --patch Clarinet live --glide
+tools/sing_to_synth.sh --synth synthui live         # the companion synthUI / Mirage project
 ```
+
+**Closed-loop verification (`demo`):** a built-in phrase goes through
+Voice2Midi into the synth. The synth's real audio output is recorded with
+`pw-record` and analysed again, and `tools/verify_render.py` checks:
+- the note sequence the synth actually played
+- vibrato depth, which shows whether the synth applies pitch bend and MPE correctly
+- pitch stability on steady notes, which shows how clean the synth itself is
+
+| Synth | Notes | Vibrato (sent ±0.25) | Steady-note wobble | Worst tuning offset |
+|---|---|---|---|---|
+| Surge XT (Init) | 23/23 | ±0.23 | 0.0 cents | 0.5 cents |
+| synthUI | 23/23 | ±0.25 | 0.7 cents | 7.2 cents (random per-note detune) |
+
+[synthUI / Mirage](https://github.com/yedidiaSch/Mirage) is monophonic and
+supports pitch bend only up to ±1. With `--synth synthui`, Voice2Midi switches
+to Mono output and sends loudness to CC7, which synthUI maps to its filter.
 
 In live mode the delay from voice to synth is about 60 ms of engine
 lookahead, plus audio buffering. Use `--lookahead 30` to reduce it, at some
@@ -189,7 +208,7 @@ src/
   plugin/    JUCE AudioProcessor + editor (pitch trace, meter)
   audio/     ALSA / WAV / test-signal sources (CLI tools)
   app/       wav2mid, v2m_live (mic -> ALSA MIDI port), terminal tuner
-tools/       sing_to_synth.sh end-to-end harness (Voice2Midi -> synthUI)
+tools/       sing_to_synth.sh (end-to-end harness), install_surge.sh, verify_render.py
 tests/       unit tests and synthetic musical-phrase tests
 docs/        architecture and design notes
 third_party/ JUCE (git submodule, pinned to 8.0.15)

@@ -247,7 +247,9 @@ void usage() {
         "  routing   --to NAME         if no synth connects by itself, link to the first ALSA\n"
         "                              client whose name contains NAME (e.g. \"RtMidi Input Client\")\n"
         "  sound     --preset N        0 Voice, 1 Clarinet, 2 Sax/Low, 3 Flute/High, 4 Wide\n"
-        "            --mpe             MPE output (default: Mono, for monophonic synths)\n"
+        "            --mpe / --mono    output mode (default Mono, for monophonic synths like synthUI)\n"
+        "            --glide           legato pitch changes bend the held note instead of new notes\n"
+        "                              (smoothest with --mpe: ±48 bend range)\n"
         "            --bend N          mono pitch-bend range in semitones (default 1 = synthUI)\n"
         "            --dyn-cc N        loudness -> CC N (default 7 = synthUI filter cutoff), 0 = off\n"
         "            --transpose N  --gate DB  --sens 0..1  --a4 HZ\n"
@@ -323,7 +325,10 @@ int main(int argc, char** argv) {
     std::printf("Voice2Midi live  |  MIDI port %d:%d \"Voice2Midi\"  |  input: %s\n", seq.client(), seq.port(), src->description().c_str());
     std::printf("mode %s, bend ±%d, dynamics %s, engine delay %.0f ms  (Ctrl+C to stop)\n",
                 s.rt.mode == OutputMode::Mpe ? "MPE" : "Mono", s.rt.mode == OutputMode::Mpe ? s.rt.mpeBendRange : s.rt.monoBendRange,
-                s.rt.sendDynamics ? ("CC" + std::to_string(s.rt.dynamicsCC)).c_str() : "off", latMs);
+                !s.rt.sendDynamics ? "off"
+                : s.rt.mode == OutputMode::Mpe || s.rt.dynamicsCC == kDynamicsChannelPressure ? "channel pressure"
+                : ("CC" + std::to_string(s.rt.dynamicsCC)).c_str(),
+                latMs);
     std::fflush(stdout);
 
     if (waitListener) {
