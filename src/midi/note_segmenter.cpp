@@ -11,6 +11,8 @@ constexpr float kLegatoHysteresis = 0.15f;  // semitones beyond the 0.5 boundary
 constexpr float kInNoteGateDrop = 6.0f;     // dB of gate hysteresis inside a note
 constexpr float kMinDwellMs = 80.0f;        // shorter stays on a semitone mid-glide are passing tones
 constexpr float kMaxSettledTravel = 0.5f;   // semitones of drift allowed inside the decision window
+constexpr float kMaxUnconfirmedJump = 4.0f; // larger in-note pitch jumps must persist...
+constexpr float kJumpConfirmMs = 40.0f;     // ...this long, or they are detector glitches
 }  // namespace
 
 void NoteSegmenter::prepare(double sampleRate, int hop, float lookaheadMs) {
@@ -150,7 +152,7 @@ void NoteSegmenter::startNote(std::int64_t t, ExprEvent* out, int& n, bool legat
 void NoteSegmenter::continuous(std::int64_t t, ExprEvent* out, int& n) {
     const std::int64_t time = at(t).f.time;
     const float sm = smoothMidi(t);
-    if (!std::isnan(sm)) lastBend_ = sm - static_cast<float>(note_);
+    if (!std::isnan(sm) && !isPitchGlitch(t, sm)) lastBend_ = sm - static_cast<float>(note_);
     ExprEvent e;
     e.time = time;
     e.type = ExprEvent::Type::Bend;
@@ -162,6 +164,22 @@ void NoteSegmenter::continuous(std::int64_t t, ExprEvent* out, int& n) {
     e.type = ExprEvent::Type::Timbre;
     e.timbre = timbreEma_;
     out[n++] = e;
+}
+
+// A large jump away from the sounding pitch (typically an octave error of the
+// detector) only counts if the new pitch holds for kJumpConfirmMs; otherwise the
+// frame is a glitch and the bend keeps its previous value.
+bool NoteSegmenter::isPitchGlitch(std::int64_t t, float sm) const {
+    const float current = static_cast<float>(note_) + lastBend_;
+    if (std::fabs(sm - current) <= kMaxUnconfirmedJump) return false;
+    int near = 0, total = 0;
+    for (std::int64_t i = t; i <= std::min<std::int64_t>(t + frames(kJumpConfirmMs), newest_); ++i) {
+        const float m = smoothMidi(i);
+        if (std::isnan(m)) continue;
+        ++total;
+        near += std::fabs(m - sm) < 1.0f ? 1 : 0;
+    }
+    return total == 0 || near * 10 < total * 8;
 }
 
 int NoteSegmenter::forceNoteOff(ExprEvent* out) {

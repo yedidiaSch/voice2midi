@@ -202,6 +202,24 @@ static void testLegatoGlidesNoPassingNotes() {
     }
 }
 
+static void testOctaveGlitchIgnored() {
+    // A held A3 whose detected pitch briefly jumps an octave (20 ms) mid-note.
+    std::vector<Point> c = {{0.1, 57, -120}, {0.11, 57, -10}, {0.6, 57, -10}, {0.6001, 69, -10},
+                            {0.62, 69, -10}, {0.6201, 57, -10}, {1.1, 57, -10}, {1.11, 57, -120}};
+    Settings s;
+    s.rt.legato = LegatoMode::Glide;
+    auto ev = run(synth(c), s);
+    auto ns = notes(ev);
+    float maxBend = 0;
+    for (const auto& e : ev)
+        if ((e.bytes[0] & 0xF0) == 0xE0)
+            maxBend = std::max(maxBend, std::fabs(static_cast<float>((e.bytes[1] | (e.bytes[2] << 7)) - 8192) / 8192.0f * 48.0f));
+    dump("octave glitch", ns);
+    std::printf("  octave glitch: max |bend| %.2f semitones\n", maxBend);
+    CHECK(ns.size() == 1 && ns[0].note == 57);
+    CHECK(maxBend < 1.0f);
+}
+
 static void testTonguedRepeat() {
     std::vector<Point> c = {{0.1, 67, -120}, {0.11, 67, -10}, {0.5, 67, -10}, {0.51, 67, -40},
                             {0.53, 67, -40}, {0.54, 67, -10}, {0.9, 67, -10}, {0.91, 67, -120}};
@@ -299,6 +317,7 @@ int main() {
     testSeparateNotes();
     testLegato();
     testLegatoGlidesNoPassingNotes();
+    testOctaveGlitchIgnored();
     testVibrato();
     testTonguedRepeat();
     testVelocity();

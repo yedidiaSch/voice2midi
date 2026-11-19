@@ -167,6 +167,45 @@ bool writeWavFloat(const std::string& path, const std::vector<float>& x, int sr)
     return std::fclose(f) == 0;
 }
 
+// ---------------- automatic input level ----------------
+// Learns the noise floor and the singer's level, applies gain so the voice peaks
+// around -12 dBFS, and puts the gate ~12 dB above the (gained) noise. Makes the
+// mic's volume setting irrelevant. Runs on the capture thread, no allocation.
+class AutoLevel {
+public:
+    void prepare(float sampleRate, std::size_t maxBlock) {
+        sr_ = sampleRate;
+        buf_.assign(maxBlock, 0.0f);
+    }
+    // Returns a pointer to the gained samples (valid until the next call).
+    const float* process(const float* x, std::size_t n) {
+        double e = 0;
+        for (std::size_t i = 0; i < n; ++i) e += static_cast<double>(x[i]) * x[i];
+        const float lvl = 10.0f * std::log10(static_cast<float>(e / std::max<std::size_t>(n, 1)) + 1e-12f);
+        const float dt = static_cast<float>(n) / sr_;
+        // Noise floor: falls fast, rises slowly (0.5 dB/s) so singing doesn't drag it up.
+        if (lvl < floor_) floor_ += (lvl - floor_) * std::min(1.0f, dt / 0.05f);
+        else floor_ = std::min(lvl, floor_ + 0.5f * dt);
+        // Voice peak: anything well above the floor; slow decay so it can re-adapt.
+        if (lvl > floor_ + 20.0f) peak_ = std::max(peak_, lvl);
+        peak_ = std::max(floor_ + 20.0f, peak_ - 0.3f * dt);
+        // Gain toward the target, slewed at 10 dB/s.
+        const float target = std::clamp(kTargetPeakDb - peak_, 0.0f, kMaxGainDb);
+        gainDb_ += std::clamp(target - gainDb_, -10.0f * dt, 10.0f * dt);
+        const float g = std::pow(10.0f, gainDb_ / 20.0f);
+        const std::size_t m = std::min(n, buf_.size());
+        for (std::size_t i = 0; i < m; ++i) buf_[i] = x[i] * g;
+        return buf_.data();
+    }
+    float gainDb() const { return gainDb_; }
+    float gateDb() const { return std::clamp(floor_ + gainDb_ + 12.0f, -75.0f, -30.0f); }
+
+private:
+    static constexpr float kTargetPeakDb = -12.0f, kMaxGainDb = 40.0f;
+    float sr_ = 48000, floor_ = -90.0f, peak_ = -30.0f, gainDb_ = 0.0f;
+    std::vector<float> buf_;
+};
+
 // ---------------- built-in demo phrase (voice-like tone) ----------------
 class DemoSource : public tone::AudioSource {
 public:
@@ -282,6 +321,7 @@ void usage() {
         "            --lookahead MS    decision lookahead (default 40; lower = less delay)\n"
         "  timing    --wait-listener   don't start until a synth is connected to our port\n"
         "            --start-delay S   extra seconds to wait after the listener connects\n"
+        "  level     --auto-level / --no-auto-level   automatic gain + gate (default: on for the mic)\n"
         "  record    --record-dir DIR  save input.wav, midi.csv and session.json (for analysis)\n"
         "  exit      --seconds N       stop after N seconds\n");
 }
@@ -293,6 +333,7 @@ int main(int argc, char** argv) {
     bool demo = false, waitListener = false;
     double seconds = 0, startDelay = 0, stallAt = -1;
     std::string recordDir;
+    int autoLevel = -1;  // -1 = default (on for the mic, off for files/demo)
     Settings s;
     s.lookaheadMs = 40;
     s.rt.mode = OutputMode::Mono;
@@ -318,6 +359,8 @@ int main(int argc, char** argv) {
             s.minHz = p.minHz;
             s.maxHz = p.maxHz;
         } else if (a == "--mpe") { s.rt.mode = OutputMode::Mpe; s.rt.sendTimbre = true; }
+        else if (a == "--mono") { s.rt.mode = OutputMode::Mono; }
+        else if (a == "--glide") s.rt.legato = LegatoMode::Glide;
         else if (a == "--bend") s.rt.monoBendRange = std::stoi(next());
         else if (a == "--dyn-cc") { const int cc = std::stoi(next()); s.rt.sendDynamics = cc > 0; s.rt.dynamicsCC = cc; }
         else if (a == "--transpose") s.rt.transpose = std::stoi(next());
@@ -327,6 +370,8 @@ int main(int argc, char** argv) {
         else if (a == "--lookahead") s.lookaheadMs = std::stof(next());
         else if (a == "--seconds") seconds = std::stod(next());
         else if (a == "--record-dir") recordDir = next();
+        else if (a == "--auto-level") autoLevel = 1;
+        else if (a == "--no-auto-level") autoLevel = 0;
         else if (a == "--wait-listener") waitListener = true;
         else if (a == "--test-stall") stallAt = std::stod(next());  // demo only: freeze input at SEC
         else if (a == "--start-delay") startDelay = std::stod(next());
@@ -352,12 +397,13 @@ int main(int argc, char** argv) {
 
     const double latMs = engine.latencySamples() / engine.sampleRate() * 1000.0;
     std::printf("Voice2Midi live  |  MIDI port %d:%d \"Voice2Midi\"  |  input: %s\n", seq.client(), seq.port(), src->description().c_str());
-    std::printf("mode %s, bend ±%d, dynamics %s, engine delay %.0f ms  (Ctrl+C to stop)\n",
-                s.rt.mode == OutputMode::Mpe ? "MPE" : "Mono", s.rt.mode == OutputMode::Mpe ? s.rt.mpeBendRange : s.rt.monoBendRange,
+    std::printf("mode %s, bend ±%d, dynamics %s, engine delay %.0f ms%s  (Ctrl+C to stop)\n",
+                (std::string(s.rt.mode == OutputMode::Mpe ? "MPE" : "Mono") + (s.rt.legato == LegatoMode::Glide ? " glide" : " retrigger")).c_str(),
+                s.rt.mode == OutputMode::Mpe ? s.rt.mpeBendRange : s.rt.monoBendRange,
                 !s.rt.sendDynamics ? "off"
                 : s.rt.mode == OutputMode::Mpe || s.rt.dynamicsCC == kDynamicsChannelPressure ? "channel pressure"
                 : ("CC" + std::to_string(s.rt.dynamicsCC)).c_str(),
-                latMs);
+                latMs, (autoLevel == 1 || (autoLevel == -1 && !demo && wav.empty())) ? ", auto level" : "");
     std::fflush(stdout);
 
     if (waitListener) {
@@ -387,6 +433,11 @@ int main(int argc, char** argv) {
         recMidi.reserve(1500000);
         sink.log = &recMidi;
     }
+    const bool useAutoLevel = autoLevel == 1 || (autoLevel == -1 && !demo && wav.empty());
+    AutoLevel level;
+    level.prepare(src->sampleRate(), 16384);
+    std::atomic<float> shownGain{0}, shownGate{s.rt.gateDb};
+    RuntimeSettings liveRt = s.rt;
     std::int64_t processed = 0;
     std::atomic<std::int64_t> t0MonoNs{0};  // steady-clock time of input sample 0
     src->start([&](const float* x, std::size_t n) {
@@ -396,8 +447,26 @@ int main(int argc, char** argv) {
                        static_cast<std::int64_t>(static_cast<double>(n) / src->sampleRate() * 1e9);
         if (resetEngine.exchange(false)) engine.reset();  // after a stall: start clean
         sink.blockStart = processed;
-        engine.process(x, static_cast<int>(n), sink);
-        if (!recordDir.empty() && recIn.size() + n <= recIn.capacity()) recIn.insert(recIn.end(), x, x + n);
+        const float* in = x;
+        if (useAutoLevel) {
+            for (std::size_t off = 0; off < n;) {  // chunk to the preallocated buffer size
+                const std::size_t m = std::min<std::size_t>(n - off, 16384);
+                in = level.process(x + off, m);
+                if (std::fabs(level.gateDb() - liveRt.gateDb) > 1.0f) {
+                    liveRt.gateDb = level.gateDb();
+                    engine.setRuntime(liveRt);
+                }
+                sink.blockStart = processed + static_cast<std::int64_t>(off);
+                engine.process(in, static_cast<int>(m), sink);
+                if (!recordDir.empty() && recIn.size() + m <= recIn.capacity()) recIn.insert(recIn.end(), in, in + m);
+                off += m;
+            }
+            shownGain.store(level.gainDb(), std::memory_order_relaxed);
+            shownGate.store(liveRt.gateDb, std::memory_order_relaxed);
+        } else {
+            engine.process(x, static_cast<int>(n), sink);
+            if (!recordDir.empty() && recIn.size() + n <= recIn.capacity()) recIn.insert(recIn.end(), x, x + n);
+        }
         processed += static_cast<std::int64_t>(n);
         lastAudio.store(arrival.time_since_epoch().count(), std::memory_order_relaxed);
     });
@@ -454,9 +523,13 @@ int main(int argc, char** argv) {
             const int fill = std::clamp(static_cast<int>((lvl + 70.0f) / 70.0f * 20.0f), 0, 20);
             for (int i = 0; i < 20; ++i) bar[i] = i < fill ? '#' : '.';
             bar[20] = 0;
-            std::printf("\r\033[2K  out %-4s  in %7.1f Hz  [%s] %5.1f dB  notes %lu  msgs %lu",
-                        note >= 0 ? namer.name(note).c_str() : "--", m > 0 ? namer.midiToFrequency(m) : 0.0, bar, lvl,
-                        sink.notes.load(), seq.sent());
+            char gain[48] = "";
+            if (useAutoLevel)
+                std::snprintf(gain, sizeof gain, "  gain %+3.0f gate %3.0f", static_cast<double>(shownGain.load()),
+                              static_cast<double>(shownGate.load()));
+            std::printf("\r\033[2K  out %-4s  in %7.1f Hz  [%s] %5.1f dB%s  notes %lu",
+                        note >= 0 ? namer.name(note).c_str() : "--", m > 0 ? namer.midiToFrequency(m) : 0.0, bar, lvl, gain,
+                        sink.notes.load());
             std::fflush(stdout);
         }
         if (seconds > 0 && std::chrono::duration<double>(now - t0).count() > seconds) break;
@@ -490,11 +563,13 @@ int main(int argc, char** argv) {
             std::fprintf(j,
                          "{\n  \"sample_rate\": %d,\n  \"latency_samples\": %d,\n  \"t0_mono_ns\": %lld,\n  \"input_samples\": %lld,\n"
                          "  \"midi_messages\": %zu,\n  \"input_errors\": %lu,\n  \"stalls\": %u,\n  \"mode\": \"%s\",\n"
-                         "  \"legato\": \"%s\",\n  \"bend_range\": %d,\n  \"gate_db\": %.1f,\n  \"a4\": %.2f\n}\n",
+                         "  \"legato\": \"%s\",\n  \"bend_range\": %d,\n  \"gate_db\": %.1f,\n  \"a4\": %.2f,\n  \"auto_level\": %s,\n  \"gain_db\": %.1f\n}\n",
                          sr, engine.latencySamples(), static_cast<long long>(t0MonoNs.load()), static_cast<long long>(processed),
                          recMidi.size(), src->errors(), stalls, s.rt.mode == OutputMode::Mpe ? "mpe" : "mono",
                          s.rt.legato == LegatoMode::Glide ? "glide" : "retrigger",
-                         s.rt.mode == OutputMode::Mpe ? s.rt.mpeBendRange : s.rt.monoBendRange, s.rt.gateDb, s.rt.a4Hz);
+                         s.rt.mode == OutputMode::Mpe ? s.rt.mpeBendRange : s.rt.monoBendRange,
+                         useAutoLevel ? liveRt.gateDb : s.rt.gateDb, s.rt.a4Hz, useAutoLevel ? "true" : "false",
+                         useAutoLevel ? level.gainDb() : 0.0f);
             std::fclose(j);
         }
         std::printf("recorded session to %s (%s)\n", recordDir.c_str(), okWav && m && j ? "ok" : "WRITE ERROR");

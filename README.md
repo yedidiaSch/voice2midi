@@ -113,6 +113,16 @@ stays in sync.
 3. In **Options → Audio/MIDI Settings**, choose the input device and a **MIDI output**.
 4. Connect that port to a synth, using `aconnect` or the PipeWire or JACK patchbay.
 
+### Just play
+```bash
+tools/play.py            # put earphones on and sing; n/p = next/previous sound, q = quit
+tools/play.py --notes    # a new note for every pitch (default: one note that glides with your voice)
+```
+`play.py` starts the live bridge and Surge XT with a list of voice-friendly
+sounds. You don't need to set anything up. The input level is automatic: it
+learns your mic's noise floor and your voice level, applies gain (up to
++40 dB) and sets the gate, so the system-mixer mic volume doesn't matter.
+
 ### Live: sing into a synth (`v2m_live`)
 `v2m_live` runs the engine on the microphone in real time and publishes an ALSA
 MIDI port named **Voice2Midi**, so any ALSA or RtMidi synth can be played by

@@ -395,12 +395,18 @@ def analyze(outdir):
     def add(ex, status, summary, details=()):
         results.append(dict(ex=ex, status=status, summary=summary, details=list(details)))
 
+    def effective_pitch(n):
+        # note + median pitch bend while it sounds (in glide mode the pitch moves via bend)
+        end = n["off"] if n["off"] is not None else n["on"] + 0.3
+        bb = [v for t, v in bends.get(n["ch"], []) if n["on"] + 0.04 <= t <= end]
+        return n["note"] + (statistics.median(bb) if bb else 0.0)
+
     consistent = total = 0
     for n in notes:
         sm = sung_median(n)
         if sm is not None:
             total += 1
-            consistent += abs(sm - n["note"]) <= 0.75
+            consistent += abs(sm - effective_pitch(n)) <= 0.75
 
     for ex, w in zip(EXERCISES, windows):
         ns = [n for n in notes if in_win(w, n)]
