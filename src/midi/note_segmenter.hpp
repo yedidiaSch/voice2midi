@@ -51,7 +51,7 @@ private:
     int frames(float ms) const;
 
     float mapRange(float db, float lo, float hi) const;
-    void startNote(std::int64_t t, ExprEvent* out, int& n, bool legatoFrom, int oldNote);
+    void startNote(std::int64_t t, ExprEvent* out, int& n, bool legatoFrom, int oldNote, int knownNote = -1);
     void continuous(std::int64_t t, ExprEvent* out, int& n);
 
     double sr_ = 48000;

@@ -12,12 +12,13 @@ import sys
 import tempfile
 
 # Demo phrase as Voice2Midi renders it (see DemoSource in src/app/live.cpp):
-# arpeggio | legato scale down | long vibrato A4 | 4x tongued G4 | slide D4 -> G4
+# arpeggio | legato scale down | long vibrato A4 | 4x tongued G4 | quick slide D4 -> G4
+# (a 300 ms slide is a glide into the new note: no passing semitones)
 EXPECTED = [60, 64, 67, 72,
             72, 71, 69, 67, 65, 64, 62, 60,
             69,
             67, 67, 67, 67,
-            62, 63, 64, 65, 66, 67]
+            62, 67]
 NAMES = {"C": 0, "C#": 1, "Db": 1, "D": 2, "D#": 3, "Eb": 3, "E": 4, "F": 5, "F#": 6, "Gb": 6,
          "G": 7, "G#": 8, "Ab": 8, "A": 9, "A#": 10, "Bb": 10, "B": 11}
 

@@ -132,14 +132,40 @@ private:
     std::atomic<unsigned long> sent_{0};
 };
 
+// One logged MIDI message; t = input sample index at which it was emitted.
+struct MidiRec {
+    std::int64_t t;
+    std::uint8_t b[3];
+    std::uint8_t n;
+};
+
 struct SeqSink : tone::MidiSink {
     SeqOut* out = nullptr;
     std::atomic<unsigned long> notes{0};
-    void add(const std::uint8_t* b, int size, int) override {
+    std::vector<MidiRec>* log = nullptr;  // preallocated; never grows on the audio thread
+    std::int64_t blockStart = 0;
+    void add(const std::uint8_t* b, int size, int offset) override {
         if ((b[0] & 0xF0) == 0x90 && size == 3 && b[2] > 0) notes.fetch_add(1, std::memory_order_relaxed);
         out->send(b, size);
+        if (log && log->size() < log->capacity()) {
+            MidiRec r{blockStart + offset, {b[0], size > 1 ? b[1] : std::uint8_t{0}, size > 2 ? b[2] : std::uint8_t{0}}, static_cast<std::uint8_t>(size)};
+            log->push_back(r);
+        }
     }
 };
+
+bool writeWavFloat(const std::string& path, const std::vector<float>& x, int sr) {
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    auto u32 = [&](std::uint32_t v) { std::fwrite(&v, 4, 1, f); };
+    auto u16 = [&](std::uint16_t v) { std::fwrite(&v, 2, 1, f); };
+    const auto bytes = static_cast<std::uint32_t>(x.size() * sizeof(float));
+    std::fwrite("RIFF", 1, 4, f); u32(36 + bytes); std::fwrite("WAVEfmt ", 1, 8, f);
+    u32(16); u16(3); u16(1); u32(static_cast<std::uint32_t>(sr)); u32(static_cast<std::uint32_t>(sr) * 4); u16(4); u16(32);
+    std::fwrite("data", 1, 4, f); u32(bytes);
+    std::fwrite(x.data(), sizeof(float), x.size(), f);
+    return std::fclose(f) == 0;
+}
 
 // ---------------- built-in demo phrase (voice-like tone) ----------------
 class DemoSource : public tone::AudioSource {
@@ -256,6 +282,7 @@ void usage() {
         "            --lookahead MS    decision lookahead (default 40; lower = less delay)\n"
         "  timing    --wait-listener   don't start until a synth is connected to our port\n"
         "            --start-delay S   extra seconds to wait after the listener connects\n"
+        "  record    --record-dir DIR  save input.wav, midi.csv and session.json (for analysis)\n"
         "  exit      --seconds N       stop after N seconds\n");
 }
 }  // namespace
@@ -265,6 +292,7 @@ int main(int argc, char** argv) {
     std::string device = "default", wav, to;
     bool demo = false, waitListener = false;
     double seconds = 0, startDelay = 0, stallAt = -1;
+    std::string recordDir;
     Settings s;
     s.lookaheadMs = 40;
     s.rt.mode = OutputMode::Mono;
@@ -298,6 +326,7 @@ int main(int argc, char** argv) {
         else if (a == "--a4") s.rt.a4Hz = std::stof(next());
         else if (a == "--lookahead") s.lookaheadMs = std::stof(next());
         else if (a == "--seconds") seconds = std::stod(next());
+        else if (a == "--record-dir") recordDir = next();
         else if (a == "--wait-listener") waitListener = true;
         else if (a == "--test-stall") stallAt = std::stod(next());  // demo only: freeze input at SEC
         else if (a == "--start-delay") startDelay = std::stod(next());
@@ -350,12 +379,30 @@ int main(int argc, char** argv) {
     using Clock = std::chrono::steady_clock;
     std::atomic<Clock::rep> lastAudio{Clock::now().time_since_epoch().count()};
     std::atomic<bool> resetEngine{false};
+    // Optional session recording (buffers preallocated: 15 min of audio, 1.5M MIDI messages).
+    std::vector<float> recIn;
+    std::vector<MidiRec> recMidi;
+    if (!recordDir.empty()) {
+        recIn.reserve(static_cast<std::size_t>(src->sampleRate() * 900));
+        recMidi.reserve(1500000);
+        sink.log = &recMidi;
+    }
+    std::int64_t processed = 0;
+    std::atomic<std::int64_t> t0MonoNs{0};  // steady-clock time of input sample 0
     src->start([&](const float* x, std::size_t n) {
+        const auto arrival = Clock::now();
+        if (processed == 0)
+            t0MonoNs = std::chrono::duration_cast<std::chrono::nanoseconds>(arrival.time_since_epoch()).count() -
+                       static_cast<std::int64_t>(static_cast<double>(n) / src->sampleRate() * 1e9);
         if (resetEngine.exchange(false)) engine.reset();  // after a stall: start clean
+        sink.blockStart = processed;
         engine.process(x, static_cast<int>(n), sink);
-        lastAudio.store(Clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+        if (!recordDir.empty() && recIn.size() + n <= recIn.capacity()) recIn.insert(recIn.end(), x, x + n);
+        processed += static_cast<std::int64_t>(n);
+        lastAudio.store(arrival.time_since_epoch().count(), std::memory_order_relaxed);
     });
     bool stalled = false;
+    unsigned stalls = 0;
     unsigned long reportedErrors = 0;
 
     NoteNamer namer;
@@ -380,6 +427,7 @@ int main(int argc, char** argv) {
         const auto silentFor = now - Clock::time_point(Clock::duration(lastAudio.load(std::memory_order_relaxed)));
         if (!stalled && silentFor > std::chrono::milliseconds(500)) {
             stalled = true;
+            ++stalls;
             if (const int note = engine.currentNote(); note >= 0) {
                 const std::uint8_t off[3] = {static_cast<std::uint8_t>(0x80 | (s.rt.mode == OutputMode::Mono ? s.rt.monoChannel - 1 : 0)),
                                              static_cast<std::uint8_t>(note), 0};
@@ -420,11 +468,36 @@ int main(int argc, char** argv) {
         const std::uint8_t off[3] = {static_cast<std::uint8_t>(0x80 | (s.rt.mode == OutputMode::Mono ? s.rt.monoChannel - 1 : 0)),
                                      static_cast<std::uint8_t>(note), 0};
         seq.send(off, 3);
+        if (!recordDir.empty()) recMidi.push_back(MidiRec{processed, {off[0], off[1], off[2]}, 3});
     }
     for (int ch = 0; ch < 16; ++ch) {
         const std::uint8_t allOff[3] = {static_cast<std::uint8_t>(0xB0 | ch), 123, 0};
         seq.send(allOff, 3);
     }
     std::printf("\nsummary: notes %lu, MIDI messages %lu, listeners: %s\n", sink.notes.load(), seq.sent(), lastSubs.empty() ? "none" : lastSubs.c_str());
+
+    if (!recordDir.empty()) {
+        const int sr = static_cast<int>(src->sampleRate());
+        const bool okWav = writeWavFloat(recordDir + "/input.wav", recIn, sr);
+        FILE* m = std::fopen((recordDir + "/midi.csv").c_str(), "w");
+        if (m) {
+            std::fprintf(m, "t_samples,b0,b1,b2\n");
+            for (const auto& r : recMidi) std::fprintf(m, "%lld,%d,%d,%d\n", static_cast<long long>(r.t), r.b[0], r.b[1], r.b[2]);
+            std::fclose(m);
+        }
+        FILE* j = std::fopen((recordDir + "/session.json").c_str(), "w");
+        if (j) {
+            std::fprintf(j,
+                         "{\n  \"sample_rate\": %d,\n  \"latency_samples\": %d,\n  \"t0_mono_ns\": %lld,\n  \"input_samples\": %lld,\n"
+                         "  \"midi_messages\": %zu,\n  \"input_errors\": %lu,\n  \"stalls\": %u,\n  \"mode\": \"%s\",\n"
+                         "  \"legato\": \"%s\",\n  \"bend_range\": %d,\n  \"gate_db\": %.1f,\n  \"a4\": %.2f\n}\n",
+                         sr, engine.latencySamples(), static_cast<long long>(t0MonoNs.load()), static_cast<long long>(processed),
+                         recMidi.size(), src->errors(), stalls, s.rt.mode == OutputMode::Mpe ? "mpe" : "mono",
+                         s.rt.legato == LegatoMode::Glide ? "glide" : "retrigger",
+                         s.rt.mode == OutputMode::Mpe ? s.rt.mpeBendRange : s.rt.monoBendRange, s.rt.gateDb, s.rt.a4Hz);
+            std::fclose(j);
+        }
+        std::printf("recorded session to %s (%s)\n", recordDir.c_str(), okWav && m && j ? "ok" : "WRITE ERROR");
+    }
     return 0;
 }

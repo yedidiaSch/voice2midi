@@ -158,6 +158,37 @@ In live mode the delay from voice to synth is about 60 ms of engine
 lookahead, plus audio buffering. Use `--lookahead 30` to reduce it, at some
 cost to accuracy.
 
+#### Guided vocal test (sing with earphones)
+`tools/vocal_test.py` runs a guided session of about 3 minutes against Surge XT.
+Each exercise plays a reference tone in your earphones, counts down, and records
+you while the synth follows your voice:
+
+| Exercise | What is checked |
+|---|---|
+| Background noise | No notes from silence; noise floor compared with the gate |
+| Long steady note | One continuous note; your pitch steadiness and intonation |
+| 5 short notes | Exactly 5 re-articulated notes |
+| Legato scale (do re mi fa sol) | Correct intervals, no passing notes from glides |
+| Vibrato | One note; MIDI bend depth matches your vibrato depth |
+| Crescendo | One note; MPE pressure follows your loudness |
+| Soft / medium / loud | Velocity order follows your attack levels |
+| Slide | Semitone steps (retrigger) or a single bent note (`--glide`) |
+
+The report also covers stuck notes, whether each MIDI note matches the pitch
+you actually sang, audio-input health and latency. Each session is saved to
+`build/vocal-test/<timestamp>/`:
+- `input.wav`: your mic
+- `synth.wav`: what you heard
+- `midi.csv`: every MIDI message, sample-stamped
+- `report.md`
+
+```bash
+tools/vocal_test.py                  # interactive; asks for your voice range
+tools/vocal_test.py -- --glide       # extra v2m_live options after --
+tools/vocal_test.py --simulate       # synthetic singer (self-test of the whole harness)
+tools/vocal_test.py --analyze build/vocal-test/<session>
+```
+
 ### Offline: `wav2mid`
 ```bash
 ./build/wav2mid take.wav take.mid --preset 1 --mode mpe
@@ -208,7 +239,8 @@ src/
   plugin/    JUCE AudioProcessor + editor (pitch trace, meter)
   audio/     ALSA / WAV / test-signal sources (CLI tools)
   app/       wav2mid, v2m_live (mic -> ALSA MIDI port), terminal tuner
-tools/       sing_to_synth.sh (end-to-end harness), install_surge.sh, verify_render.py
+tools/       sing_to_synth.sh (end-to-end harness), vocal_test.py (guided singing test),
+             install_surge.sh, verify_render.py
 tests/       unit tests and synthetic musical-phrase tests
 docs/        architecture and design notes
 third_party/ JUCE (git submodule, pinned to 8.0.15)

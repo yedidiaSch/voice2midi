@@ -9,6 +9,8 @@ namespace {
 constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
 constexpr float kLegatoHysteresis = 0.15f;  // semitones beyond the 0.5 boundary
 constexpr float kInNoteGateDrop = 6.0f;     // dB of gate hysteresis inside a note
+constexpr float kMinDwellMs = 80.0f;        // shorter stays on a semitone mid-glide are passing tones
+constexpr float kMaxSettledTravel = 0.5f;   // semitones of drift allowed inside the decision window
 }  // namespace
 
 void NoteSegmenter::prepare(double sampleRate, int hop, float lookaheadMs) {
@@ -106,15 +108,18 @@ float NoteSegmenter::mapRange(float db, float lo, float hi) const {
     return std::clamp((db - lo) / (hi - lo), 0.0f, 1.0f);
 }
 
-void NoteSegmenter::startNote(std::int64_t t, ExprEvent* out, int& n, bool legato, int oldNote) {
-    const int skip = frames(20.0f), len = frames(40.0f);
-    const std::int64_t a = std::min<std::int64_t>(t + skip, newest_);
-    const std::int64_t b = std::min<std::int64_t>(t + skip + len, newest_);
-    float pitch = medianSmooth(a, b);
-    if (std::isnan(pitch)) pitch = medianSmooth(t, newest_);
-    if (std::isnan(pitch)) return;
-
-    const int newNote = static_cast<int>(std::lround(pitch));
+void NoteSegmenter::startNote(std::int64_t t, ExprEvent* out, int& n, bool legato, int oldNote, int knownNote) {
+    int newNote = knownNote;
+    if (newNote < 0) {
+        // Attack from silence / re-articulation: skip the first 20 ms (pitch scoop).
+        const int skip = frames(20.0f), len = frames(40.0f);
+        const std::int64_t a = std::min<std::int64_t>(t + skip, newest_);
+        const std::int64_t b = std::min<std::int64_t>(t + skip + len, newest_);
+        float pitch = medianSmooth(a, b);
+        if (std::isnan(pitch)) pitch = medianSmooth(t, newest_);
+        if (std::isnan(pitch)) return;
+        newNote = static_cast<int>(std::lround(pitch));
+    }
     if (legato && newNote == oldNote) return;  // settled back on the same note
     const float v = std::pow(mapRange(maxLevel(t, t + frames(30.0f)), rt_.velMinDb, rt_.velMaxDb),
                              std::max(0.1f, rt_.velCurve));
@@ -252,12 +257,50 @@ int NoteSegmenter::push(const FeatureFrame& f, ExprEvent* out) {
                     }
                     change = total > 0 && onTarget * 10 >= total * 6;
                 }
+                // Still travelling: if the pitch moves by more than half a semitone across
+                // the window in the direction of the change, we are mid-glide. Wait until
+                // it settles (works even when the lookahead is too short to see the end).
+                if (change) {
+                    const int dir = target > note_ ? 1 : -1;
+                    float first = kNaN, last = kNaN;
+                    for (std::int64_t i = t; i <= t + minNoteF; ++i) {
+                        const float m = smoothMidi(i);
+                        if (std::isnan(m)) continue;
+                        if (std::isnan(first)) first = m;
+                        last = m;
+                    }
+                    if (!std::isnan(first) && (last - first) * static_cast<float>(dir) > kMaxSettledTravel) change = false;
+                }
+                // Passing-tone rejection: in a glide between notes the pitch crosses the
+                // intermediate semitones and keeps going. If it continues past the
+                // candidate (same direction) after dwelling on it for less than
+                // kMinDwellMs, the candidate is a passing tone, not a new note.
+                if (change) {
+                    const int dir = target > note_ ? 1 : -1;
+                    int dwell = 0;
+                    for (std::int64_t i = t - 1; valid(i) && i > noteStart_; --i) {  // dwell before t
+                        const float m = smoothMidi(i);
+                        if (std::isnan(m) || std::lround(m) != target) break;
+                        ++dwell;
+                    }
+                    for (std::int64_t i = t; i <= newest_; ++i) {
+                        const float m = smoothMidi(i);
+                        if (std::isnan(m)) continue;
+                        if ((m - static_cast<float>(target)) * static_cast<float>(dir) > 0.5f) {
+                            change = dwell >= frames(kMinDwellMs);
+                            break;
+                        }
+                        if (std::lround(m) == target) ++dwell;
+                    }
+                }
             } else {
                 change = dist > bendLimit;
             }
             if (change) {
                 const int old = note_;
-                startNote(t, out, n, true, old);
+                // Legato: the note is the settled target found above (re-measuring
+                // later would land mid-glide on a passing semitone).
+                startNote(t, out, n, true, old, rt_.legato == LegatoMode::Retrigger ? target : -1);
                 return n;
             }
         }

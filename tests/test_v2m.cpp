@@ -170,6 +170,38 @@ static void testVibrato() {
     CHECK(hi > 0.2f && hi < 0.4f && lo < -0.2f && lo > -0.4f);
 }
 
+// Real singers glide 50-120 ms between legato notes; the passing semitones must
+// not become notes, also with the short lookahead used live.
+static void testLegatoGlidesNoPassingNotes() {
+    for (float lookahead : {80.0f, 40.0f}) {
+        for (double glide : {0.06, 0.12}) {
+            std::vector<Point> c = {{0.1, 60, -120}, {0.11, 60, -10}};
+            double t = 0.11;
+            const float steps[] = {60, 62, 64, 65, 67};
+            for (int k = 0; k < 4; ++k) {
+                t += 0.5;
+                c.push_back({t, steps[k], -10});
+                c.push_back({t + glide, steps[k + 1], -10});
+                t += glide;
+            }
+            c.push_back({t + 0.5, 67, -10});
+            c.push_back({t + 0.51, 67, -120});
+            Settings s;
+            s.lookaheadMs = lookahead;
+            auto ns = notes(run(synth(c), s));
+            std::vector<int> got;
+            for (const auto& n : ns) got.push_back(n.note);
+            const bool ok = got == std::vector<int>{60, 62, 64, 65, 67};
+            if (!ok) {
+                std::printf("  lookahead %.0f ms, glide %.0f ms:", lookahead, glide * 1000);
+                for (int g : got) std::printf(" %d", g);
+                std::printf("\n");
+            }
+            CHECK(ok);
+        }
+    }
+}
+
 static void testTonguedRepeat() {
     std::vector<Point> c = {{0.1, 67, -120}, {0.11, 67, -10}, {0.5, 67, -10}, {0.51, 67, -40},
                             {0.53, 67, -40}, {0.54, 67, -10}, {0.9, 67, -10}, {0.91, 67, -120}};
@@ -266,6 +298,7 @@ int main() {
     testFft();
     testSeparateNotes();
     testLegato();
+    testLegatoGlidesNoPassingNotes();
     testVibrato();
     testTonguedRepeat();
     testVelocity();
