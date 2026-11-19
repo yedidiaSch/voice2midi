@@ -22,10 +22,15 @@ public:
     bool start(Callback cb) override;
     void stop() override;
     unsigned long xruns() const override { return xruns_.load(std::memory_order_relaxed); }
+    unsigned long errors() const override { return errors_.load(std::memory_order_relaxed); }
+    unsigned long reopens() const { return reopens_.load(std::memory_order_relaxed); }
+    std::string lastErrorText() const override;
+    bool alive() const override { return alive_.load(); }
     std::string description() const override;
 
 private:
     void run(const Callback& cb);
+    bool reopen();
 
     std::string device_;
     unsigned requestedRate_, rate_ = 0, channels_ = 1;
@@ -35,7 +40,9 @@ private:
     std::vector<float> rawF_, mono_;
     std::vector<short> rawS_;
     std::atomic<bool> running_{false};
-    std::atomic<unsigned long> xruns_{0};
+    std::atomic<unsigned long> xruns_{0}, errors_{0}, reopens_{0};
+    std::atomic<int> lastError_{0};
+    std::atomic<bool> alive_{false};
     std::thread thread_;
 };
 

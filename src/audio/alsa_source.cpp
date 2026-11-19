@@ -3,6 +3,7 @@
 #include <alsa/asoundlib.h>
 #include <pthread.h>
 
+#include <chrono>
 #include <sstream>
 
 namespace tone {
@@ -50,6 +51,7 @@ bool AlsaSource::open() {
 bool AlsaSource::start(Callback cb) {
     if (!pcm_) { error_ = "not open"; return false; }
     running_ = true;
+    alive_ = true;
     thread_ = std::thread([this, cb = std::move(cb)] {
         // Best effort real-time priority (needs rtprio limits / CAP_SYS_NICE).
         sched_param sp{};
@@ -63,14 +65,40 @@ bool AlsaSource::start(Callback cb) {
 void AlsaSource::run(const Callback& cb) {
     snd_pcm_prepare(pcm_);
     snd_pcm_start(pcm_);
+    int consecutiveFailures = 0;
     while (running_.load(std::memory_order_relaxed)) {
         snd_pcm_sframes_t n = isFloat_ ? snd_pcm_readi(pcm_, rawF_.data(), period_)
                                        : snd_pcm_readi(pcm_, rawS_.data(), period_);
+        if (n == 0) continue;
         if (n < 0) {
+            // Never let the capture thread die silently: record, recover, retry.
+            errors_.fetch_add(1, std::memory_order_relaxed);
+            lastError_.store(static_cast<int>(n), std::memory_order_relaxed);
             if (n == -EPIPE) xruns_.fetch_add(1, std::memory_order_relaxed);
-            if (snd_pcm_recover(pcm_, static_cast<int>(n), 1) < 0) break;
+            if (snd_pcm_recover(pcm_, static_cast<int>(n), 1) >= 0) {
+                snd_pcm_start(pcm_);
+                continue;
+            }
+            ++consecutiveFailures;
+            snd_pcm_drop(pcm_);
+            snd_pcm_prepare(pcm_);
+            snd_pcm_start(pcm_);
+            if (consecutiveFailures >= 20) {  // device is gone or wedged: reopen it
+                snd_pcm_close(pcm_);
+                pcm_ = nullptr;
+                while (running_.load(std::memory_order_relaxed) && !reopen())
+                    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                if (!pcm_) break;
+                reopens_.fetch_add(1, std::memory_order_relaxed);
+                snd_pcm_prepare(pcm_);
+                snd_pcm_start(pcm_);
+                consecutiveFailures = 0;
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
             continue;
         }
+        consecutiveFailures = 0;
         const float inv = 1.0f / static_cast<float>(channels_);
         for (snd_pcm_sframes_t i = 0; i < n; ++i) {
             float acc = 0;
@@ -82,6 +110,25 @@ void AlsaSource::run(const Callback& cb) {
         }
         cb(mono_.data(), static_cast<std::size_t>(n));
     }
+    alive_ = false;
+}
+
+bool AlsaSource::reopen() {
+    const auto savedRate = rate_;
+    requestedRate_ = savedRate;  // keep the engine's sample rate
+    if (!open()) return false;
+    if (rate_ != savedRate) {    // cannot change rate under a running engine
+        snd_pcm_close(pcm_);
+        pcm_ = nullptr;
+        rate_ = savedRate;
+        return false;
+    }
+    return true;
+}
+
+std::string AlsaSource::lastErrorText() const {
+    const int e = lastError_.load(std::memory_order_relaxed);
+    return e ? snd_strerror(e) : "";
 }
 
 void AlsaSource::stop() {

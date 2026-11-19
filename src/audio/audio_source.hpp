@@ -19,6 +19,9 @@ public:
     virtual void stop() = 0;                 // joins the audio thread
     virtual bool finished() const { return false; }  // finite sources (WAV)
     virtual unsigned long xruns() const { return 0; }
+    virtual unsigned long errors() const { return 0; }       // device read errors (recovered)
+    virtual std::string lastErrorText() const { return {}; }
+    virtual bool alive() const { return true; }               // capture thread still running
     virtual std::string description() const = 0;
     const std::string& error() const { return error_; }
 

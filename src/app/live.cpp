@@ -144,7 +144,7 @@ struct SeqSink : tone::MidiSink {
 // ---------------- built-in demo phrase (voice-like tone) ----------------
 class DemoSource : public tone::AudioSource {
 public:
-    explicit DemoSource(float sr) : sr_(sr) {}
+    explicit DemoSource(float sr, double stallAt = -1) : sr_(sr), stallAt_(stallAt) {}
     ~DemoSource() override { stop(); }
     bool open() override { build(); return true; }
     float sampleRate() const override { return sr_; }
@@ -155,7 +155,13 @@ public:
         th_ = std::thread([this, cb = std::move(cb)] {
             constexpr std::size_t kBlock = 256;
             auto next = std::chrono::steady_clock::now();
+            bool stalledOnce = false;
             for (std::size_t pos = 0; running_ && pos < x_.size(); pos += kBlock) {
+                if (!stalledOnce && stallAt_ >= 0 && static_cast<double>(pos) / sr_ >= stallAt_) {
+                    stalledOnce = true;  // fault injection: input stops delivering audio
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+                    next = std::chrono::steady_clock::now();
+                }
                 cb(x_.data() + pos, std::min(kBlock, x_.size() - pos));
                 next += std::chrono::microseconds(static_cast<long>(kBlock * 1e6 / sr_));
                 std::this_thread::sleep_until(next);
@@ -226,6 +232,7 @@ private:
         }
     }
     float sr_;
+    double stallAt_;
     std::vector<float> x_;
     std::atomic<bool> running_{false}, done_{false};
     std::thread th_;
@@ -255,7 +262,7 @@ int main(int argc, char** argv) {
     using namespace tone;
     std::string device = "default", wav, to;
     bool demo = false, waitListener = false;
-    double seconds = 0, startDelay = 0;
+    double seconds = 0, startDelay = 0, stallAt = -1;
     Settings s;
     s.lookaheadMs = 40;
     s.rt.mode = OutputMode::Mono;
@@ -290,6 +297,7 @@ int main(int argc, char** argv) {
         else if (a == "--lookahead") s.lookaheadMs = std::stof(next());
         else if (a == "--seconds") seconds = std::stod(next());
         else if (a == "--wait-listener") waitListener = true;
+        else if (a == "--test-stall") stallAt = std::stod(next());  // demo only: freeze input at SEC
         else if (a == "--start-delay") startDelay = std::stod(next());
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); usage(); return 1; }
     }
@@ -298,7 +306,7 @@ int main(int argc, char** argv) {
     if (!seq.open("Voice2Midi")) { std::fputs("error: cannot open ALSA sequencer\n", stderr); return 2; }
 
     std::unique_ptr<AudioSource> src;
-    if (demo) src = std::make_unique<DemoSource>(48000.0f);
+    if (demo) src = std::make_unique<DemoSource>(48000.0f, stallAt);
     else if (!wav.empty()) src = std::make_unique<WavSource>(wav);
     else src = std::make_unique<AlsaSource>(device, 48000, 128);
     if (!src->open()) { std::fprintf(stderr, "error: %s\n", src->error().c_str()); return 2; }
@@ -334,7 +342,16 @@ int main(int argc, char** argv) {
     }
 
     // The engine runs on the capture thread (single consumer); MIDI goes out immediately.
-    src->start([&](const float* x, std::size_t n) { engine.process(x, static_cast<int>(n), sink); });
+    using Clock = std::chrono::steady_clock;
+    std::atomic<Clock::rep> lastAudio{Clock::now().time_since_epoch().count()};
+    std::atomic<bool> resetEngine{false};
+    src->start([&](const float* x, std::size_t n) {
+        if (resetEngine.exchange(false)) engine.reset();  // after a stall: start clean
+        engine.process(x, static_cast<int>(n), sink);
+        lastAudio.store(Clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+    });
+    bool stalled = false;
+    unsigned long reportedErrors = 0;
 
     NoteNamer namer;
     namer.a4Hz = s.rt.a4Hz;
@@ -353,6 +370,28 @@ int main(int argc, char** argv) {
         if (subs != lastSubs) {
             std::printf("%s[MIDI listeners: %s]\n", tty ? "\r\033[2K" : "", nsubs ? subs.c_str() : "none yet - start a synth or use aconnect");
             lastSubs = subs;
+        }
+        // Watchdog: if audio stops arriving, release the sounding note so nothing hangs.
+        const auto silentFor = now - Clock::time_point(Clock::duration(lastAudio.load(std::memory_order_relaxed)));
+        if (!stalled && silentFor > std::chrono::milliseconds(500)) {
+            stalled = true;
+            if (const int note = engine.currentNote(); note >= 0) {
+                const std::uint8_t off[3] = {static_cast<std::uint8_t>(0x80 | (s.rt.mode == OutputMode::Mono ? s.rt.monoChannel - 1 : 0)),
+                                             static_cast<std::uint8_t>(note), 0};
+                seq.send(off, 3);
+            }
+            resetEngine = true;
+            std::printf("%s[warning] no audio from the input for %.1f s%s%s - released the current note\n", tty ? "\r\033[2K" : "",
+                        std::chrono::duration<double>(silentFor).count(), src->alive() ? "" : " (capture thread stopped)",
+                        src->lastErrorText().empty() ? "" : (", last error: " + src->lastErrorText()).c_str());
+        } else if (stalled && silentFor < std::chrono::milliseconds(100)) {
+            stalled = false;
+            std::printf("%s[info] audio input resumed\n", tty ? "\r\033[2K" : "");
+        }
+        if (src->errors() != reportedErrors) {
+            reportedErrors = src->errors();
+            std::printf("%s[info] input read error recovered (%lu so far, last: %s)\n", tty ? "\r\033[2K" : "", reportedErrors,
+                        src->lastErrorText().c_str());
         }
         if (tty) {
             const int note = engine.currentNote();
