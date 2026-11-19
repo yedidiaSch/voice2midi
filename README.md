@@ -88,6 +88,7 @@ To build only the core, tools and tests (no JUCE), add `-DV2M_BUILD_PLUGIN=OFF`.
 | VST3 plugin | `build/Voice2Midi_artefacts/Release/VST3/Voice2Midi.vst3` (also installed to `~/.vst3`) |
 | Standalone app | `build/Voice2Midi_artefacts/Release/Standalone/Voice2Midi` |
 | Offline converter | `build/wav2mid` |
+| Live MIDI bridge | `build/v2m_live` |
 | Terminal tuner | `build/tone_detector` |
 
 ---
@@ -111,6 +112,32 @@ stays in sync.
 2. Click the yellow banner to unmute the input. Pass-through is off by default in the standalone, so this is safe.
 3. In **Options → Audio/MIDI Settings**, choose the input device and a **MIDI output**.
 4. Connect that port to a synth, using `aconnect` or the PipeWire or JACK patchbay.
+
+### Live: sing into a synth (`v2m_live`)
+`v2m_live` runs the engine on the microphone in real time and publishes an ALSA
+MIDI port named **Voice2Midi**, so any ALSA or RtMidi synth can be played by
+voice.
+
+```bash
+./build/v2m_live                       # mic -> MIDI port "Voice2Midi" (Mono, bend ±1, loudness -> CC7)
+./build/v2m_live --demo                # built-in test phrase instead of the mic
+./build/v2m_live --mpe --lookahead 30  # MPE output, less delay
+```
+
+`tools/sing_to_synth.sh` is an end-to-end harness for the companion
+[synthUI / Mirage](https://github.com/yedidiaSch/Mirage) project. It builds everything,
+starts the bridge, launches the synth, verifies the MIDI link and reports
+PASS or FAIL:
+
+```bash
+tools/sing_to_synth.sh demo     # automated test: demo phrase -> synth (you hear it), PASS/FAIL
+tools/sing_to_synth.sh live     # put on earphones and sing; Ctrl+C to stop
+tools/sing_to_synth.sh wav take.wav
+```
+
+In live mode the delay from voice to synth is about 60 ms of engine
+lookahead, plus audio buffering. Use `--lookahead 30` to reduce it, at some
+cost to accuracy.
 
 ### Offline: `wav2mid`
 ```bash
@@ -161,7 +188,8 @@ src/
   engine/    Voice2Midi facade + settings (real-time safe)
   plugin/    JUCE AudioProcessor + editor (pitch trace, meter)
   audio/     ALSA / WAV / test-signal sources (CLI tools)
-  app/       wav2mid, terminal tuner
+  app/       wav2mid, v2m_live (mic -> ALSA MIDI port), terminal tuner
+tools/       sing_to_synth.sh end-to-end harness (Voice2Midi -> synthUI)
 tests/       unit tests and synthetic musical-phrase tests
 docs/        architecture and design notes
 third_party/ JUCE (git submodule, pinned to 8.0.15)

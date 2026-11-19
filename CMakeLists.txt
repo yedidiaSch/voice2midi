@@ -51,6 +51,12 @@ if(V2M_BUILD_TOOLS)
     target_compile_definitions(tone_detector PRIVATE TONE_HAVE_ALSA)
   endif()
 
+  if(ALSA_FOUND)
+    add_executable(v2m_live src/app/live.cpp src/audio/alsa_source.cpp)
+    target_link_libraries(v2m_live PRIVATE v2m_core PkgConfig::ALSA)
+    target_compile_options(v2m_live PRIVATE ${WARN})
+  endif()
+
   add_executable(wav2mid src/app/wav2mid.cpp)
   target_link_libraries(wav2mid PRIVATE v2m_core)
   target_compile_options(wav2mid PRIVATE ${WARN})
