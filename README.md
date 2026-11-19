@@ -115,11 +115,17 @@ stays in sync.
 
 ### Just play
 ```bash
-tools/play.py            # put earphones on and sing; n/p = next/previous sound, q = quit
-tools/play.py --notes    # a new note for every pitch (default: one note that glides with your voice)
+tools/play.py             # earphones on, sing; Surge XT opens with its full GUI; q = quit
+tools/play.py --notes     # a new note for every pitch (default: one note that glides with your voice)
+tools/play.py --no-gui    # headless Surge; n/p cycle through 12 voice-friendly sounds
 ```
-`play.py` starts the live bridge and Surge XT with a list of voice-friendly
-sounds. You don't need to set anything up. The input level is automatic: it
+`play.py` starts the live bridge and opens Surge XT, so you can pick sounds in its
+patch browser and adjust them while you sing. You don't need to set anything up:
+- **MIDI routing:** before launch it enables the `Voice2Midi out` port in
+  `~/.config/Surge XT.settings`, refreshing the ALSA client id each time. Other
+  settings are kept, and the original file is backed up once as `.bak`.
+- **MPE:** Surge switches to MPE on its own when it receives Voice2Midi's MPE
+  setup message. The input level is automatic: it
 learns your mic's noise floor and your voice level, applies gain (up to
 +40 dB) and sets the gate, so the system-mixer mic volume doesn't matter.
 

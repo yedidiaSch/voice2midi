@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """Play a synth with your voice. No tests, no reports - just sing.
 
-    tools/play.py                 # sing -> Surge XT (earphones on!)
+    tools/play.py                 # sing -> Surge XT with its full GUI (earphones on!)
     tools/play.py --notes         # a new note for every pitch (default: smooth glide)
-    tools/play.py --sound Flute   # start with a sound whose name contains "Flute"
+    tools/play.py --no-gui        # headless Surge; n/p switch between 12 voice-friendly sounds
+    tools/play.py --no-gui --sound Flute
 
-While playing:   n / p = next / previous sound     q = quit
+With the GUI, pick sounds in Surge's patch browser and tweak anything while you sing.
+q (in this terminal) = quit
 Extra v2m_live options can follow --, e.g.  tools/play.py -- --transpose 12
 """
 import argparse
 import os
+import shutil
+import xml.etree.ElementTree as ET
 import select
 import signal
 import subprocess
@@ -22,6 +26,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = os.path.join(ROOT, "build")
 SURGE_DIR = os.environ.get("SURGE_DIR", os.path.expanduser("~/.local/opt/surge-xt"))
 SURGE_CLI = os.path.join(SURGE_DIR, "usr/bin/surge-xt-cli")
+SURGE_GUI = os.path.join(SURGE_DIR, "usr/bin/Surge XT")
+SURGE_SETTINGS = os.path.expanduser("~/.config/Surge XT.settings")
 PATCHES = os.path.join(SURGE_DIR, "usr/share/surge-xt/patches_factory")
 
 # Sounds that respond well to a voice (MPE pressure / bend). Missing ones are skipped.
@@ -37,10 +43,61 @@ def log(msg):
     sys.stdout.flush()
 
 
+def v2m_client_id():
+    out = subprocess.run(["aconnect", "-i"], capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        if line.startswith("client ") and "'Voice2Midi'" in line:
+            return int(line.split()[1].rstrip(":"))
+    return None
+
+
+def configure_surge_gui(client_id):
+    """Enable the Voice2Midi port as MIDI input in the Surge XT standalone settings.
+
+    JUCE identifies ALSA ports as "<client>-<port>", and the client number can change
+    between runs, so this is refreshed before every launch. Other settings are kept;
+    the original file is backed up once to 'Surge XT.settings.bak'."""
+    out_name = None
+    for line in subprocess.run([SURGE_CLI, "-l"], capture_output=True, text=True).stdout.splitlines():
+        if "Output Audio Device: [0.0]" in line:  # the ALSA default device (PipeWire)
+            out_name = line.split(": ALSA.", 1)[1].strip()
+    if os.path.exists(SURGE_SETTINGS):
+        if not os.path.exists(SURGE_SETTINGS + ".bak"):
+            shutil.copy2(SURGE_SETTINGS, SURGE_SETTINGS + ".bak")
+        try:
+            root = ET.parse(SURGE_SETTINGS).getroot()
+        except ET.ParseError:
+            root = ET.Element("PROPERTIES")
+    else:
+        root = ET.Element("PROPERTIES")
+
+    value = next((v for v in root.findall("VALUE") if v.get("name") == "audioSetup"), None)
+    if value is None:
+        value = ET.SubElement(root, "VALUE", name="audioSetup")
+    setup = value.find("DEVICESETUP")
+    if setup is None:  # first run: sensible defaults (48 kHz, 256 frames, default output, no audio input)
+        setup = ET.SubElement(value, "DEVICESETUP", deviceType="ALSA", audioOutputDeviceName=out_name or "",
+                              audioInputDeviceName="", audioDeviceRate="48000", audioDeviceBufferSize="256")
+    for m in list(setup.findall("MIDIINPUT")):
+        if "Voice2Midi" in (m.get("name") or ""):
+            setup.remove(m)
+    ET.SubElement(setup, "MIDIINPUT", name="Voice2Midi out", identifier=f"{client_id}-0")
+    os.makedirs(os.path.dirname(SURGE_SETTINGS), exist_ok=True)
+    ET.ElementTree(root).write(SURGE_SETTINGS, encoding="UTF-8", xml_declaration=True)
+
+
+def linked_to_synth():
+    """True when the Voice2Midi port has a subscriber (the synth)."""
+    out = subprocess.run(["aconnect", "-l"], capture_output=True, text=True).stdout
+    block = out.split("'Voice2Midi'", 1)[1].split("\nclient ", 1)[0] if "'Voice2Midi'" in out else ""
+    return "Connecting To" in block
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--notes", action="store_true", help="new note per pitch instead of one gliding note")
-    ap.add_argument("--sound", default="", help="start with the first sound whose name contains this")
+    ap.add_argument("--sound", default="", help="(--no-gui) start with the first sound whose name contains this")
+    ap.add_argument("--no-gui", action="store_true", help="headless Surge (switch sounds with n/p)")
     ap.add_argument("v2m_args", nargs="*")
     args = ap.parse_args()
 
@@ -90,7 +147,25 @@ def main():
             break
         time.sleep(0.1)
     print("\n  🎧 Earphones on, then sing. " + ("Notes mode." if args.notes else "Glide mode: the synth follows your exact pitch."))
-    start_surge(cur)
+    gui = None
+    if args.no_gui:
+        start_surge(cur)
+    else:
+        cid = v2m_client_id()
+        if cid is None:
+            sys.exit("Voice2Midi MIDI port did not appear")
+        configure_surge_gui(cid)
+        gui = subprocess.Popen([SURGE_GUI], stdout=open(os.path.join(logdir, "play_surge_gui.log"), "w"),
+                               stderr=subprocess.STDOUT)
+        for _ in range(100):
+            if linked_to_synth():
+                break
+            time.sleep(0.1)
+        if linked_to_synth():
+            log("♪ Surge XT window is open and listening. Pick sounds in its patch browser.   (q quits)")
+        else:
+            log("! Surge didn't connect. In Surge: Options > Audio/MIDI Settings > enable 'Voice2Midi out'.")
+        surge = gui
 
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd) if sys.stdin.isatty() else None
@@ -101,13 +176,15 @@ def main():
             r, _, _ = select.select([sys.stdin], [], [], 0.2)
             if not r:
                 if surge and surge.poll() is not None:
+                    if gui:  # the user closed the Surge window: we're done
+                        break
                     log("! synth stopped - restarting")
                     start_surge(cur)
                 continue
             k = sys.stdin.read(1).lower()
             if k == "q":
                 break
-            if k in ("n", "p"):
+            if k in ("n", "p") and not gui:
                 cur = (cur + (1 if k == "n" else -1)) % len(sounds)
                 start_surge(cur)
     except KeyboardInterrupt:
