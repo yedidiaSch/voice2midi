@@ -1,0 +1,7 @@
+build/
+.cache/
+*.mid
+*.wav
+!tests/data/**/*.wav
+.vscode/
+.idea/

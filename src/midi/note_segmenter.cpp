@@ -1,0 +1,270 @@
+#include "midi/note_segmenter.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+namespace tone {
+namespace {
+constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
+constexpr float kLegatoHysteresis = 0.15f;  // semitones beyond the 0.5 boundary
+constexpr float kInNoteGateDrop = 6.0f;     // dB of gate hysteresis inside a note
+}  // namespace
+
+void NoteSegmenter::prepare(double sampleRate, int hop, float lookaheadMs) {
+    sr_ = sampleRate;
+    hop_ = hop;
+    K_ = std::max(8, frames(lookaheadMs));
+    const int past = frames(40.0f) + 4;
+    ring_.assign(static_cast<std::size_t>(K_ + past + 8), Stored{FeatureFrame{}, kNaN});
+    scratch_.assign(ring_.size(), 0.0f);
+    reset();
+}
+
+void NoteSegmenter::reset() {
+    newest_ = -1;
+    inNote_ = false;
+    note_ = 0;
+    noteStart_ = 0;
+    lastBend_ = 0;
+    pressEma_ = timbreEma_ = 0;
+}
+
+int NoteSegmenter::frames(float ms) const {
+    return std::max(1, static_cast<int>(std::lround(ms * 0.001 * sr_ / hop_)));
+}
+
+const NoteSegmenter::Stored& NoteSegmenter::at(std::int64_t i) const {
+    static const Stored kEmpty{FeatureFrame{}, kNaN};
+    if (!valid(i)) return kEmpty;
+    return ring_[static_cast<std::size_t>(i % static_cast<std::int64_t>(ring_.size()))];
+}
+
+bool NoteSegmenter::active(std::int64_t i, float gate) const {
+    const Stored& s = at(i);
+    return valid(i) && s.f.voiced && s.f.levelDb > gate;
+}
+
+int NoteSegmenter::countActive(std::int64_t a, std::int64_t b, float gate) const {
+    int c = 0;
+    for (std::int64_t i = a; i <= b; ++i) c += active(i, gate) ? 1 : 0;
+    return c;
+}
+
+float NoteSegmenter::smoothMidi(std::int64_t i) const {
+    float v[5];
+    int n = 0;
+    for (std::int64_t j = i - 2; j <= i + 2; ++j) {
+        const float m = at(j).midi;
+        if (!std::isnan(m)) v[n++] = m;
+    }
+    if (n == 0) return kNaN;
+    for (int i = 1; i < n; ++i)  // insertion sort, n <= 5
+        for (int j = i; j > 0 && v[j - 1] > v[j]; --j) std::swap(v[j - 1], v[j]);
+    return v[n / 2];
+}
+
+float NoteSegmenter::medianSmooth(std::int64_t a, std::int64_t b) {
+    int n = 0;
+    for (std::int64_t i = a; i <= b && n < static_cast<int>(scratch_.size()); ++i) {
+        const float m = smoothMidi(i);
+        if (!std::isnan(m)) scratch_[static_cast<std::size_t>(n++)] = m;
+    }
+    if (n == 0) return kNaN;
+    std::nth_element(scratch_.begin(), scratch_.begin() + n / 2, scratch_.begin() + n);
+    return scratch_[static_cast<std::size_t>(n / 2)];
+}
+
+float NoteSegmenter::maxLevel(std::int64_t a, std::int64_t b) const {
+    float m = -120.0f;
+    for (std::int64_t i = a; i <= b; ++i)
+        if (valid(i)) m = std::max(m, at(i).f.levelDb);
+    return m;
+}
+
+float NoteSegmenter::minLevel(std::int64_t a, std::int64_t b) const {
+    float m = 0.0f;
+    for (std::int64_t i = a; i <= b; ++i)
+        if (valid(i)) m = std::min(m, at(i).f.levelDb);
+    return m;
+}
+
+bool NoteSegmenter::onsetAt(std::int64_t t) const {
+    // Attack = steepest point of a significant level rise.
+    auto slope = [this](std::int64_t i) { return at(i + 1).f.levelDb - at(i - 1).f.levelDb; };
+    const float s = slope(t);
+    if (s <= 0) return false;
+    for (std::int64_t i = t - 2; i <= t + 2; ++i)
+        if (i != t && slope(i) > s) return false;
+    const float riseDb = 14.0f - 11.0f * std::clamp(rt_.onsetSensitivity, 0.0f, 1.0f);  // 14 dB .. 3 dB
+    const float rise = maxLevel(t, t + frames(10.0f)) - minLevel(t - frames(30.0f), t);
+    return rise > riseDb;
+}
+
+float NoteSegmenter::mapRange(float db, float lo, float hi) const {
+    if (hi <= lo) return db >= hi ? 1.0f : 0.0f;
+    return std::clamp((db - lo) / (hi - lo), 0.0f, 1.0f);
+}
+
+void NoteSegmenter::startNote(std::int64_t t, ExprEvent* out, int& n, bool legato, int oldNote) {
+    const int skip = frames(20.0f), len = frames(40.0f);
+    const std::int64_t a = std::min<std::int64_t>(t + skip, newest_);
+    const std::int64_t b = std::min<std::int64_t>(t + skip + len, newest_);
+    float pitch = medianSmooth(a, b);
+    if (std::isnan(pitch)) pitch = medianSmooth(t, newest_);
+    if (std::isnan(pitch)) return;
+
+    const int newNote = static_cast<int>(std::lround(pitch));
+    if (legato && newNote == oldNote) return;  // settled back on the same note
+    const float v = std::pow(mapRange(maxLevel(t, t + frames(30.0f)), rt_.velMinDb, rt_.velMaxDb),
+                             std::max(0.1f, rt_.velCurve));
+    const float sm = smoothMidi(t);
+    lastBend_ = std::isnan(sm) ? 0.0f : sm - static_cast<float>(newNote);
+
+    ExprEvent on;
+    on.time = at(t).f.time;
+    on.type = ExprEvent::Type::NoteOn;
+    on.note = newNote + rt_.transpose;
+    on.velocity = v;
+    on.bend = lastBend_;
+    on.pressure = pressEma_;
+    on.timbre = timbreEma_;
+    out[n++] = on;
+    if (legato) {  // overlap: new note on before old note off
+        ExprEvent off;
+        off.time = on.time;
+        off.type = ExprEvent::Type::NoteOff;
+        off.note = oldNote + rt_.transpose;
+        out[n++] = off;
+    }
+    inNote_ = true;
+    note_ = newNote;
+    noteStart_ = t;
+}
+
+void NoteSegmenter::continuous(std::int64_t t, ExprEvent* out, int& n) {
+    const std::int64_t time = at(t).f.time;
+    const float sm = smoothMidi(t);
+    if (!std::isnan(sm)) lastBend_ = sm - static_cast<float>(note_);
+    ExprEvent e;
+    e.time = time;
+    e.type = ExprEvent::Type::Bend;
+    e.bend = lastBend_;
+    out[n++] = e;
+    e.type = ExprEvent::Type::Pressure;
+    e.pressure = pressEma_;
+    out[n++] = e;
+    e.type = ExprEvent::Type::Timbre;
+    e.timbre = timbreEma_;
+    out[n++] = e;
+}
+
+int NoteSegmenter::forceNoteOff(ExprEvent* out) {
+    if (!inNote_) return 0;
+    ExprEvent off;
+    off.time = valid(newest_ - K_) ? at(newest_ - K_).f.time : 0;
+    off.type = ExprEvent::Type::NoteOff;
+    off.note = note_ + rt_.transpose;
+    out[0] = off;
+    inNote_ = false;
+    return 1;
+}
+
+int NoteSegmenter::push(const FeatureFrame& f, ExprEvent* out) {
+    ++newest_;
+    Stored& s = ring_[static_cast<std::size_t>(newest_ % static_cast<std::int64_t>(ring_.size()))];
+    s.f = f;
+    s.midi = (f.voiced && f.f0 > 0) ? 69.0f + 12.0f * std::log2(f.f0 / rt_.a4Hz) : kNaN;
+
+    const std::int64_t t = newest_ - K_;
+    if (t < 0) return 0;
+    const Stored& cur = at(t);
+    int n = 0;
+
+    // Expression envelopes (always tracked, ~15 ms time constant).
+    const float alpha = 1.0f - std::exp(-static_cast<float>(hop_) / static_cast<float>(sr_ * 0.015));
+    pressEma_ += alpha * (mapRange(cur.f.levelDb, rt_.dynMinDb, rt_.dynMaxDb) - pressEma_);
+    if (cur.f.centroidHz > 0) {
+        const float tim = std::clamp((std::log2(cur.f.centroidHz) - std::log2(300.0f)) /
+                                         (std::log2(6000.0f) - std::log2(300.0f)), 0.0f, 1.0f);
+        timbreEma_ += alpha * (tim - timbreEma_);
+    }
+
+    const int minNoteF = std::min(frames(rt_.minNoteMs), K_ - 2);
+    const int gapF = std::min(frames(rt_.gapMs), K_ - 1);
+
+    // Onset timing comes from the level envelope (10 ms RMS), which reacts
+    // faster than YIN voicing; voicing only confirms a pitched note follows.
+    const int soonF = frames(8.0f);
+    auto pitchedNoteAhead = [&](float gate) {
+        return countActive(t, t + soonF, gate) > 0 && countActive(t, t + minNoteF, gate) * 10 >= (minNoteF + 1) * 7;
+    };
+
+    if (!inNote_) {
+        if (cur.f.levelDb > rt_.gateDb && pitchedNoteAhead(rt_.gateDb)) startNote(t, out, n, false, 0);
+        return n;
+    }
+
+    const float gateIn = rt_.gateDb - kInNoteGateDrop;
+    const std::int64_t age = t - noteStart_;
+
+    // Re-articulation (tonguing, new syllable). Checked before voicing: YIN is
+    // briefly unvoiced exactly at a re-attack.
+    if (age >= minNoteF && cur.f.levelDb > gateIn && onsetAt(t) && pitchedNoteAhead(rt_.gateDb)) {
+        ExprEvent off;
+        off.time = cur.f.time;
+        off.type = ExprEvent::Type::NoteOff;
+        off.note = note_ + rt_.transpose;
+        out[n++] = off;
+        inNote_ = false;
+        startNote(t, out, n, false, 0);
+        return n;
+    }
+
+    if (!active(t, gateIn)) {
+        if (countActive(t + 1, t + gapF, gateIn) == 0) {  // real silence ahead -> note off
+            ExprEvent off;
+            off.time = cur.f.time;
+            off.type = ExprEvent::Type::NoteOff;
+            off.note = note_ + rt_.transpose;
+            out[n++] = off;
+            inNote_ = false;
+        }
+        return n;  // short dropout: hold everything
+    }
+
+    if (age >= minNoteF) {
+        // Legato pitch change: the next minNote settles on a different semitone.
+        const float med = medianSmooth(t, t + minNoteF);
+        if (!std::isnan(med)) {
+            const float dist = std::fabs(med - static_cast<float>(note_));
+            const int target = static_cast<int>(std::lround(med));
+            const float bendLimit = static_cast<float>(rt_.mode == OutputMode::Mpe ? rt_.mpeBendRange : rt_.monoBendRange) - 0.5f;
+            bool change = false;
+            if (rt_.legato == LegatoMode::Retrigger) {
+                if (target != note_ && dist > 0.5f + kLegatoHysteresis) {
+                    int onTarget = 0, total = 0;
+                    for (std::int64_t i = t; i <= t + minNoteF; ++i) {
+                        const float m = smoothMidi(i);
+                        if (std::isnan(m)) continue;
+                        ++total;
+                        onTarget += std::lround(m) == target ? 1 : 0;
+                    }
+                    change = total > 0 && onTarget * 10 >= total * 6;
+                }
+            } else {
+                change = dist > bendLimit;
+            }
+            if (change) {
+                const int old = note_;
+                startNote(t, out, n, true, old);
+                return n;
+            }
+        }
+    }
+
+    continuous(t, out, n);
+    return n;
+}
+
+}  // namespace tone

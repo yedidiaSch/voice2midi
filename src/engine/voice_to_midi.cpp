@@ -1,0 +1,110 @@
+#include "engine/voice_to_midi.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+namespace tone {
+
+Voice2Midi::Voice2Midi() : queue_(8192), trace_(4096) {}
+
+void Voice2Midi::prepare(double sampleRate, const Settings& s) {
+    sr_ = sampleRate;
+    settings_ = s;
+    AnalyzerConfig ac;
+    ac.sampleRate = sampleRate;
+    ac.minHz = s.minHz;
+    ac.maxHz = s.maxHz;
+    analyzer_.prepare(ac);
+    segmenter_.prepare(sampleRate, analyzer_.hop(), s.lookaheadMs);
+    latency_ = analyzer_.delay() + segmenter_.lookaheadFrames() * analyzer_.hop();
+    pendingRt_ = s.rt;
+    segmenter_.setRuntime(s.rt);
+    mapper_.setRuntime(s.rt);
+    reset();
+}
+
+void Voice2Midi::reset() {
+    analyzer_.reset();
+    segmenter_.reset();
+    mapper_.reset();
+    queue_.clear();
+    inputPos_ = 0;
+    needSetup_ = true;
+    curNote_ = -1;
+}
+
+void Voice2Midi::setRuntime(const RuntimeSettings& rt) {
+    pendingRt_ = rt;
+    rtDirty_ = true;
+}
+
+void Voice2Midi::handleEvents(const ExprEvent* ev, int n) {
+    for (int i = 0; i < n; ++i) {
+        ExprEvent e = ev[i];
+        e.time += latency_;  // centre time -> output time (== current input position)
+        mapper_.map(e, queue_);
+    }
+}
+
+void Voice2Midi::process(const float* in, int n, MidiSink& sink) {
+    const std::int64_t blockStart = inputPos_;
+
+    if (rtDirty_) {
+        rtDirty_ = false;
+        const RuntimeSettings& old = mapper_.runtime();
+        const bool structural = old.mode != pendingRt_.mode || old.monoChannel != pendingRt_.monoChannel ||
+                                old.mpeBendRange != pendingRt_.mpeBendRange || old.monoBendRange != pendingRt_.monoBendRange ||
+                                old.transpose != pendingRt_.transpose;
+        if (structural) {  // end the current note under the old mapping
+            ExprEvent off[1];
+            const int k = segmenter_.forceNoteOff(off);
+            for (int i = 0; i < k; ++i) off[i].time = blockStart - latency_;
+            handleEvents(off, k);
+            mapper_.allNotesOff(blockStart, queue_);
+            needSetup_ = true;
+        }
+        segmenter_.setRuntime(pendingRt_);
+        mapper_.setRuntime(pendingRt_);
+    }
+    if (needSetup_) {
+        needSetup_ = false;
+        mapper_.sendSetup(blockStart, queue_);
+    }
+
+    ExprEvent events[NoteSegmenter::kMaxEventsPerFrame];
+    FeatureFrame frame;
+    int i = 0;
+    while (i < n) {
+        const int m = std::min(n - i, analyzer_.samplesUntilHop());
+        const bool ready = analyzer_.push(in + i, m, frame);
+        i += m;
+        inputPos_ += m;
+        if (!ready) continue;
+
+        const int k = segmenter_.push(frame, events);
+        handleEvents(events, k);
+
+        const float midi = frame.voiced && frame.f0 > 0 ? 69.0f + 12.0f * std::log2(frame.f0 / pendingRt_.a4Hz) : 0.0f;
+        curMidi_.store(midi, std::memory_order_relaxed);
+        curLevel_.store(frame.levelDb, std::memory_order_relaxed);
+        curNote_.store(segmenter_.soundingNote(), std::memory_order_relaxed);
+        // Trace is aligned with the MIDI decisions (delayed by the lookahead).
+        const FeatureFrame* d = segmenter_.decidedFrame();
+        if (!d) continue;
+        TracePoint tp;
+        tp.midi = d->voiced && d->f0 > 0 ? 69.0f + 12.0f * std::log2(d->f0 / pendingRt_.a4Hz) : 0.0f;
+        tp.levelDb = d->levelDb;
+        tp.note = static_cast<std::int16_t>(segmenter_.soundingNote());
+        trace_.push(&tp, 1);  // drops silently if the UI is not reading
+    }
+
+    const std::int64_t blockEnd = blockStart + n;
+    while (!queue_.empty() && queue_.front().time < blockEnd) {
+        const MidiEvent& e = queue_.front();
+        const int offset = static_cast<int>(std::clamp<std::int64_t>(e.time - blockStart, 0, n > 0 ? n - 1 : 0));
+        sink.add(e.bytes, e.size, offset);
+        queue_.pop();
+    }
+}
+
+}  // namespace tone
