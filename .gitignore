@@ -5,3 +5,5 @@ build/
 !tests/data/**/*.wav
 .vscode/
 .idea/
+__pycache__/
+*.pyc

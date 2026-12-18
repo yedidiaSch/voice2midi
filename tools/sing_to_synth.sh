@@ -16,7 +16,7 @@
 #         tools/sing_to_synth.sh --patch Clarinet live --preset 1
 #         tools/sing_to_synth.sh --synth synthui live
 #
-# Env: SYNTH_DIR (synthUI checkout), SURGE_DIR (default ~/.local/opt/surge-xt), KEEP_SYNTH=1
+# Env: SYNTH_DIR (synthUI checkout = github.com/yedidiaSch/Mirage), SURGE_DIR (default ~/.local/opt/surge-xt), KEEP_SYNTH=1
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

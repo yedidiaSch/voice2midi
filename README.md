@@ -73,7 +73,7 @@ sudo apt install build-essential cmake pkg-config libasound2-dev libfreetype-dev
 
 ### Build
 ```bash
-git clone --recursive git@github.com:yedidiaSch/voice2midi.git
+git clone --recursive https://github.com/yedidiaSch/voice2midi.git
 cd voice2midi
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
@@ -298,5 +298,8 @@ third_party/ JUCE (git submodule, pinned to 8.0.15)
 
 ## License
 
-This is a private project and no license has been chosen yet. All rights reserved.
-JUCE is used under its own license terms; see `third_party/JUCE/LICENSE.md`.
+Voice2Midi is licensed under the **GNU Affero General Public License v3.0**; see [LICENSE](LICENSE).
+
+It is built on [JUCE 8](https://juce.com), which is dual-licensed under AGPLv3 and a commercial licence. Voice2Midi uses JUCE under the AGPLv3; see `third_party/JUCE/LICENSE.md`.
+
+Copyright (C) 2026 Yedidya Schwartz
