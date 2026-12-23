@@ -1,0 +1,115 @@
+// NoteSegmenter tests on synthetic feature frames: tuning reference and scoops.
+#include <cmath>
+#include <cstdio>
+#include <functional>
+#include <vector>
+
+#include "midi/note_segmenter.hpp"
+
+static int gFailures = 0;
+#define CHECK(cond)                                                                                \
+    do {                                                                                           \
+        if (!(cond)) { ++gFailures; std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond); } \
+    } while (0)
+
+using namespace tone;
+
+constexpr double kSr = 48000;
+constexpr int kHop = 128;
+
+struct Result {
+    std::vector<int> notes;
+    float offset = 0;
+    float maxBendError = 0;  // |note + bend - sung pitch| on held frames
+};
+
+// Notes of `dur` seconds separated by 100 ms of silence; pitch(i, u) is the MIDI
+// pitch of note i at u seconds into it.
+static Result sing(const RuntimeSettings& rt, int count, double dur, const std::function<float(int, double)>& pitch) {
+    NoteSegmenter seg;
+    seg.prepare(kSr, kHop, 80.0f);
+    seg.setRuntime(rt);
+    Result r;
+    std::vector<float> sung;
+    ExprEvent out[NoteSegmenter::kMaxEventsPerFrame];
+    const double period = dur + 0.1;
+    const auto total = static_cast<int>((period * count + 0.3) * kSr / kHop);
+    int note = 0;
+    for (int f = 0; f < total; ++f) {
+        const double time = f * kHop / kSr;
+        const int i = static_cast<int>(time / period);
+        const double u = time - i * period;
+        FeatureFrame fr{};
+        fr.time = f * kHop;
+        fr.voiced = i < count && u < dur;
+        fr.levelDb = fr.voiced ? -15.0f : -90.0f;
+        const float m = fr.voiced ? pitch(i, u) : 0.0f;
+        fr.f0 = fr.voiced ? 440.0f * std::exp2((m - 69.0f) / 12.0f) : 0.0f;
+        sung.push_back(m);
+        const int n = seg.push(fr, out);
+        const int t = f - seg.lookaheadFrames();
+        for (int k = 0; k < n; ++k) {
+            if (out[k].type == ExprEvent::Type::NoteOn) {
+                note = out[k].note;
+                r.notes.push_back(note);
+            } else if (out[k].type == ExprEvent::Type::Bend) {
+                const float real = sung[static_cast<std::size_t>(t)];
+                if (real > 0) r.maxBendError = std::max(r.maxBendError, std::fabs(static_cast<float>(note) + out[k].bend - real));
+            }
+        }
+    }
+    r.offset = seg.tuningOffset();
+    return r;
+}
+
+// A singer 40 cents sharp whose pitch wobbles across the semitone boundary.
+static void testSharpSinger() {
+    const int scale[] = {60, 62, 64, 65, 67, 69, 71, 72, 71, 69, 67, 65};
+    auto pitch = [&](int i, double u) {
+        return static_cast<float>(scale[i]) + 0.4f + 0.2f * static_cast<float>(std::sin(2 * 3.14159265 * 5.5 * u));
+    };
+    RuntimeSettings on, off;
+    on.autoTune = true;
+    const Result a = sing(on, 12, 0.6, pitch), b = sing(off, 12, 0.6, pitch);
+    std::printf("  sharp singer: offset %.2f, bend error %.3f\n", a.offset, a.maxBendError);
+    CHECK(a.offset > 0.3f && a.offset < 0.45f);
+    CHECK(b.offset == 0.0f);
+    CHECK(a.notes.size() == 12);
+    // Once learnt (second half of the phrase), every note is the intended one.
+    if (a.notes.size() == 12)
+        for (int i = 6; i < 12; ++i) CHECK(a.notes[static_cast<std::size_t>(i)] == scale[i]);
+    CHECK(a.maxBendError < 0.25f);  // note + bend is still what was sung (5-frame smoothing)
+}
+
+static void testInTuneSingerUnaffected() {
+    auto pitch = [](int i, double) { return 60.0f + static_cast<float>(i) + (i % 2 ? 0.06f : -0.06f); };
+    RuntimeSettings on;
+    on.autoTune = true;
+    const Result a = sing(on, 8, 0.6, pitch);
+    CHECK(std::fabs(a.offset) < 0.08f);
+    CHECK(a.notes.size() == 8);
+    for (std::size_t i = 0; i < a.notes.size(); ++i) CHECK(a.notes[i] == 60 + static_cast<int>(i));
+}
+
+// Scoop from below into C4: only the target note may open.
+static void testScoop() {
+    for (float depth : {1.0f, 2.0f, 3.0f}) {
+        for (double arrive : {0.06, 0.09}) {
+            const Result a = sing(RuntimeSettings{}, 1, 0.6, [&](int, double u) {
+                return 60.0f - depth * static_cast<float>(std::max(0.0, 1.0 - u / arrive));
+            });
+            std::printf("  scoop %.0f st over %.0f ms:", depth, arrive * 1000);
+            for (int n : a.notes) std::printf(" %d", n);
+            std::printf("\n");
+            CHECK(a.notes.size() == 1 && a.notes[0] == 60);
+        }
+    }
+}
+
+int main() {
+    testSharpSinger();
+    testInTuneSingerUnaffected();
+    testScoop();
+    std::printf("%s (%d failures)\n", gFailures ? "FAILED" : "OK", gFailures);
+    return gFailures ? 1 : 0;
+}

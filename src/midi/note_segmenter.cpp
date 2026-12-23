@@ -24,13 +24,22 @@ constexpr float kMinDwellMs = 80.0f;        // shorter stays on a semitone mid-g
 constexpr float kMaxSettledTravel = 0.5f;   // semitones of drift allowed inside the decision window
 constexpr float kMaxUnconfirmedJump = 4.0f; // larger in-note pitch jumps must persist...
 constexpr float kJumpConfirmMs = 40.0f;     // ...this long, or they are detector glitches
+// Tuning reference. A window of about one vibrato cycle is "stable" if its two
+// halves agree (no glide); its median is then the centre of what is being sung.
+constexpr float kTuneWindowMs = 180.0f;
+constexpr float kTuneMaxTrend = 0.25f;      // semitones between the halves
+constexpr float kTuneMemoryMs = 4000.0f;    // of stable singing
+constexpr float kTuneMinEvidenceMs = 400.0f;
+constexpr float kTuneSlewPerSec = 0.25f;    // semitones per second
+// Scoop: a rise this large across the lookahead means the attack has not landed.
+constexpr float kScoopRise = 0.45f;
 }  // namespace
 
 void NoteSegmenter::prepare(double sampleRate, int hop, float lookaheadMs) {
     sr_ = sampleRate;
     hop_ = hop;
     K_ = std::max(8, frames(lookaheadMs));
-    const int past = frames(std::max(40.0f, kCenterPastMaxMs)) + 4;
+    const int past = frames(std::max(kTuneWindowMs, kCenterPastMaxMs)) + 4;
     ring_.assign(static_cast<std::size_t>(K_ + past + 8), Stored{FeatureFrame{}, kNaN});
     scratch_.assign(ring_.size(), 0.0f);
     reset();
@@ -43,6 +52,57 @@ void NoteSegmenter::reset() {
     noteStart_ = 0;
     lastBend_ = 0;
     pressEma_ = timbreEma_ = 0;
+    tuneRe_ = tuneIm_ = tuneWeight_ = offset_ = 0;
+    tuneFrames_ = 0;
+}
+
+void NoteSegmenter::updateTuning() {
+    constexpr float kTwoPi = 6.28318530718f;
+    const int w = frames(kTuneWindowMs);
+    const std::int64_t a = newest_ - w + 1;
+    if (a >= 0 && active(newest_, rt_.gateDb) && countActive(a, newest_, rt_.gateDb) == w) {
+        const float first = medianSmooth(a, a + w / 2 - 1);
+        const float second = medianSmooth(a + w / 2, newest_);
+        if (std::fabs(second - first) < kTuneMaxTrend) {  // false if either is NaN
+            const float centre = medianSmooth(a, newest_);
+            const float k = 1.0f / static_cast<float>(frames(kTuneMemoryMs));
+            tuneRe_ += k * (std::cos(kTwoPi * centre) - tuneRe_);
+            tuneIm_ += k * (std::sin(kTwoPi * centre) - tuneIm_);
+            tuneWeight_ += k * (1.0f - tuneWeight_);
+            ++tuneFrames_;
+        }
+    }
+    if (tuneFrames_ < frames(kTuneMinEvidenceMs)) return;
+    // Agreement between notes, 0 (scattered) .. 1 (all the same distance off grid).
+    const float agreement = std::hypot(tuneRe_, tuneIm_) / tuneWeight_;
+    float target = std::atan2(tuneIm_, tuneRe_) / kTwoPi;
+    // +0.5 and -0.5 are the same measurement: stay on the side already in use.
+    if (target - offset_ > 0.5f) target -= 1.0f;
+    if (offset_ - target > 0.5f) target += 1.0f;
+    target = std::clamp(target, -0.5f, 0.5f) * std::clamp((agreement - 0.4f) / 0.3f, 0.0f, 1.0f);
+    const float step = kTuneSlewPerSec * static_cast<float>(hop_ / sr_);
+    offset_ += std::clamp(target - offset_, -step, step);
+}
+
+// Pitch that names a freshly attacked note: the median 20-60 ms after the onset
+// (skipping the first transient). A singer scooping up into the note has not
+// arrived by then, so if the pitch is still well higher at the end of the
+// lookahead, use that, leaning upwards while it keeps climbing.
+float NoteSegmenter::attackPitch(std::int64_t t) {
+    const int skip = frames(20.0f), len = frames(40.0f), tail = frames(15.0f);
+    const std::int64_t a = std::min<std::int64_t>(t + skip, newest_);
+    const std::int64_t b = std::min<std::int64_t>(t + skip + len, newest_);
+    float pitch = medianSmooth(a, b);
+    if (std::isnan(pitch)) return medianSmooth(t, newest_);
+    const std::int64_t c = newest_ - tail;
+    if (c <= b - tail || countActive(c, newest_, rt_.gateDb) <= tail) return pitch;
+    const float early = medianSmooth(a, a + tail);
+    const float late = medianSmooth(c, newest_);
+    if (late - early > kScoopRise && late > pitch) {  // false if either is NaN
+        const float before = medianSmooth(c - tail, c);
+        pitch = late + (late - before > 0.25f ? 0.25f : 0.0f);
+    }
+    return pitch;
 }
 
 int NoteSegmenter::frames(float ms) const {
@@ -124,14 +184,10 @@ float NoteSegmenter::mapRange(float db, float lo, float hi) const {
 void NoteSegmenter::startNote(std::int64_t t, ExprEvent* out, int& n, bool legato, int oldNote, int knownNote) {
     int newNote = knownNote;
     if (newNote < 0) {
-        // Attack from silence / re-articulation: skip the first 20 ms (pitch scoop).
-        const int skip = frames(20.0f), len = frames(40.0f);
-        const std::int64_t a = std::min<std::int64_t>(t + skip, newest_);
-        const std::int64_t b = std::min<std::int64_t>(t + skip + len, newest_);
-        float pitch = medianSmooth(a, b);
-        if (std::isnan(pitch)) pitch = medianSmooth(t, newest_);
+        // Attack from silence / re-articulation.
+        const float pitch = attackPitch(t);
         if (std::isnan(pitch)) return;
-        newNote = static_cast<int>(std::lround(pitch));
+        newNote = static_cast<int>(std::lround(pitch - tuningOffset()));
     }
     if (legato && newNote == oldNote) return;  // settled back on the same note
     const float v = std::pow(mapRange(maxLevel(t, t + frames(30.0f)), rt_.velMinDb, rt_.velMaxDb),
@@ -210,6 +266,8 @@ int NoteSegmenter::push(const FeatureFrame& f, ExprEvent* out) {
     s.f = f;
     s.midi = (f.voiced && f.f0 > 0) ? 69.0f + 12.0f * std::log2(f.f0 / rt_.a4Hz) : kNaN;
 
+    if (rt_.autoTune) updateTuning();
+
     const std::int64_t t = newest_ - K_;
     if (t < 0) return 0;
     const Stored& cur = at(t);
@@ -276,8 +334,11 @@ int NoteSegmenter::push(const FeatureFrame& f, ExprEvent* out) {
         const float med = rt_.legato == LegatoMode::Retrigger ? medianSmooth(back, t + minNoteF)
                                                                : medianSmooth(t, t + minNoteF);
         if (!std::isnan(med)) {
-            const float dist = std::fabs(med - static_cast<float>(note_));
-            const int target = static_cast<int>(std::lround(med));
+            // Note decisions are made on the singer's grid; bends stay on real pitch.
+            const float off = tuningOffset();
+            const bool retrigger = rt_.legato == LegatoMode::Retrigger;
+            const float dist = std::fabs(med - (retrigger ? off : 0.0f) - static_cast<float>(note_));
+            const int target = static_cast<int>(std::lround(med - off));
             const float bendLimit = static_cast<float>(rt_.mode == OutputMode::Mpe ? rt_.mpeBendRange : rt_.monoBendRange) - 0.5f;
             bool change = false;
             if (rt_.legato == LegatoMode::Retrigger) {
@@ -287,7 +348,7 @@ int NoteSegmenter::push(const FeatureFrame& f, ExprEvent* out) {
                         const float m = smoothMidi(i);
                         if (std::isnan(m)) continue;
                         ++total;
-                        onTarget += std::lround(m) == target ? 1 : 0;
+                        onTarget += std::lround(m - off) == target ? 1 : 0;
                     }
                     change = total > 0 && onTarget * 10 >= total * 6;
                 }
@@ -314,17 +375,17 @@ int NoteSegmenter::push(const FeatureFrame& f, ExprEvent* out) {
                     int dwell = 0;
                     for (std::int64_t i = t - 1; valid(i) && i > noteStart_; --i) {  // dwell before t
                         const float m = smoothMidi(i);
-                        if (std::isnan(m) || std::lround(m) != target) break;
+                        if (std::isnan(m) || std::lround(m - off) != target) break;
                         ++dwell;
                     }
                     for (std::int64_t i = t; i <= newest_; ++i) {
                         const float m = smoothMidi(i);
                         if (std::isnan(m)) continue;
-                        if ((m - static_cast<float>(target)) * static_cast<float>(dir) > 0.5f) {
+                        if ((m - off - static_cast<float>(target)) * static_cast<float>(dir) > 0.5f) {
                             change = dwell >= frames(kMinDwellMs);
                             break;
                         }
-                        if (std::lround(m) == target) ++dwell;
+                        if (std::lround(m - off) == target) ++dwell;
                     }
                 }
             } else {

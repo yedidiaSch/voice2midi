@@ -22,6 +22,10 @@ struct RuntimeSettings {
     // new note. 0 = loose (vibrato, drift and slides stay one note, carried by pitch
     // bend), 1 = strict (a new note on every clear semitone step).
     float strictness = 0.5f;
+    // Automatic tuning reference: learn how far the singer sits from the a4Hz grid
+    // and choose note numbers relative to that. Pitch bend is unaffected, so note +
+    // bend is still the pitch that was sung.
+    bool autoTune = false;
 
     float velMinDb = -40.0f, velMaxDb = -6.0f, velCurve = 1.0f;
     float dynMinDb = -50.0f, dynMaxDb = -6.0f;

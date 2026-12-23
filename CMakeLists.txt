@@ -84,6 +84,9 @@ add_test(NAME v2m_tests COMMAND v2m_tests)
 add_executable(dsp_tests tests/test_dsp.cpp)
 target_link_libraries(dsp_tests PRIVATE v2m_core)
 add_test(NAME dsp_tests COMMAND dsp_tests)
+add_executable(segmentation_tests tests/test_segmentation.cpp)
+target_link_libraries(segmentation_tests PRIVATE v2m_core)
+add_test(NAME segmentation_tests COMMAND segmentation_tests)
 
 # ---------------- JUCE plugin ----------------
 if(V2M_BUILD_PLUGIN AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/JUCE/CMakeLists.txt)
