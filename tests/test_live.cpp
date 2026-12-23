@@ -249,7 +249,53 @@ static void testEngineRecovery() {
     }
 }
 
+// Any mix of prepare()/reset()/process() must still deliver every note-off.
+static void testRepeatedResetKeepsNoteOff() {
+    const auto y = synth({{0.1, 60, -120}, {0.11, 60, -10}, {0.6, 60, -10}, {0.61, 60, -120}});
+    const std::vector<float> quiet(512, 0.0f);
+    for (bool live : {false, true}) {
+        for (const char* calls : {"rr", "pp", "rprp", "r0r", "p0p"}) {  // '0' = empty block
+            Settings s;
+            s.live = live;
+            Voice2Midi v;
+            v.prepare(kSr, s);
+            Sink sink;
+            for (std::size_t pos = 0; pos < 19200; pos += 512) {
+                v.process(y.data() + pos, static_cast<int>(std::min<std::size_t>(512, 19200 - pos)), sink);
+                sink.blockStart += 512;
+            }
+            auto ns = notes(sink.ev);
+            CHECK(ns.size() == 1 && ns[0].off < 0);
+            for (const char* c = calls; *c; ++c) {
+                if (*c == 'r') v.reset();
+                else if (*c == 'p') v.prepare(kSr, s);
+                else v.process(quiet.data(), 0, sink);
+            }
+            v.process(quiet.data(), 512, sink);
+            ns = notes(sink.ev);
+            CHECK(ns.size() == 1 && ns[0].off >= 0);
+        }
+    }
+}
+
+// A quiet leftover right after a note is not a new note; the same level as a
+// clean attack from silence still is.
+static void testQuietTailAndSoftAttack() {
+    auto ns = notes(run(synth({{0.1, 60, -120}, {0.11, 60, -10}, {0.5, 60, -10}, {0.51, 60, -120},
+                               {0.52, 55, -52}, {0.6, 55, -52}, {0.621, 55, -47}, {0.622, 62, -47},
+                               {0.645, 62, -40}, {0.65, 62, -40}, {0.656, 62, -52}})));
+    dump("quiet tail", ns);
+    CHECK(ns.size() == 1);
+    ns = notes(run(synth({{0.1, 60, -120}, {0.11, 60, -10}, {0.5, 60, -10}, {0.51, 60, -120},
+                          {0.7, 62, -120}, {0.701, 62, -30}, {1.0, 62, -30}, {1.01, 62, -120}})));
+    dump("soft attack", ns);
+    CHECK(ns.size() == 2);
+    if (ns.size() == 2) CHECK(ns[1].on / kSr - 0.7 < 0.030);
+}
+
 int main() {
+    testRepeatedResetKeepsNoteOff();
+    testQuietTailAndSoftAttack();
     testEngineRecovery();
     testAttackDelay();
     testVelocityAndRelease();

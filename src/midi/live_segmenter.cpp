@@ -22,7 +22,14 @@ constexpr float kSettleSpan = 0.6f;
 constexpr float kMaxUnconfirmedJump = 4.0f;
 constexpr float kJumpConfirmMs = 40.0f;
 constexpr float kRiseWindowMs = 30.0f;
-constexpr float kReopenMs = 8.0f;}  // namespace
+constexpr float kReopenMs = 8.0f;
+constexpr float kTailMs = 500.0f;          // after a note-off
+constexpr float kTailDropDb = 15.0f;       // below the recent peak
+constexpr int kTailFrames = 16;
+constexpr float kClearConfidence = 0.93f;
+constexpr int kUnclearFrames = 5;
+constexpr float kAttackRiseDb = 25.0f;
+}  // namespace
 
 void LiveSegmenter::prepare(double sampleRate, int hop, float) {
     sr_ = sampleRate;
@@ -37,6 +44,7 @@ void LiveSegmenter::reset() {
     inNote_ = false;
     note_ = ref_ = 0;
     noteStart_ = reopenAt_ = 0;
+    lastOffAt_ = -kRing;
     stable_ = inactive_ = jump_ = 0;
     prevRaw_ = kNaN;
     lastBend_ = 0;
@@ -119,6 +127,21 @@ void LiveSegmenter::noteOff(int note, ExprEvent* out, int& n) {
     off.type = ExprEvent::Type::NoteOff;
     off.note = note + rt_.transpose;
     out[n++] = off;
+    lastOffAt_ = newest_;
+}
+
+// How many agreeing pitch estimates open a note. Clean attacks need two; what
+// looks like a blip has to last longer, which drops most of them.
+int LiveSegmenter::framesToOpen(const FeatureFrame& f) const {
+    // The tail of the previous note: much quieter than the recent singing and
+    // close behind a note-off.
+    // A level that just jumped up from near silence is a clean attack, not a
+    // tail; its first estimates may be unclear because the window is half empty.
+    const bool attack = f.levelDb - minLevel(frames(kRiseWindowMs)) > kAttackRiseDb;
+    if (attack) return kStableFrames;
+    if (newest_ - lastOffAt_ < frames(kTailMs) && f.levelDb < maxLevel(kRing - 1) - kTailDropDb) return kTailFrames;
+    // Breath, consonants and noise: the pitch estimate is not clearly periodic.
+    return f.confidence < kClearConfidence ? kUnclearFrames : kStableFrames;
 }
 
 int LiveSegmenter::forceNoteOff(ExprEvent* out) {
@@ -154,7 +177,7 @@ int LiveSegmenter::push(const FeatureFrame& f, ExprEvent* out) {
     const float sm = smoothPitch();
 
     if (!inNote_) {
-        if (f.levelDb > rt_.gateDb && stable_ >= kStableFrames && newest_ >= reopenAt_) {
+        if (f.levelDb > rt_.gateDb && stable_ >= framesToOpen(f) && newest_ >= reopenAt_) {
             // Start the envelopes at the attack's level instead of ramping from zero.
             pressEma_ = press;
             timbreEma_ = tim;
