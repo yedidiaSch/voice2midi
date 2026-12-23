@@ -47,6 +47,9 @@ constexpr float kVibMaxStrictness = 0.75f;  // stricter settings split vibrato o
 constexpr float kVibAttackMs = 300.0f;      // an attack name can still be re-read as part of a wave
 constexpr float kVibNameSlack = 0.3f;       // the name lies this close to the wave's range...
 constexpr float kVibMaxRename = 1.3f;       // ...and this close to its middle
+// Velocity of soft attacks (see velocityLevel).
+constexpr float kStillRisingDb = 1.0f;
+constexpr float kMinVelocity = 0.03f, kQuietVelocitySpan = 0.05f;  // about 5..11 of 127
 }  // namespace
 
 void NoteSegmenter::prepare(double sampleRate, int hop, float lookaheadMs) {
@@ -277,6 +280,16 @@ float NoteSegmenter::mapRange(float db, float lo, float hi) const {
     return std::clamp((db - lo) / (hi - lo), 0.0f, 1.0f);
 }
 
+// Level that sets the velocity: how loud the note is about to be. A hard attack
+// has arrived after 30 ms and is read there. A soft one is still on its way, so
+// take the peak of the whole lookahead. The slope beyond it is not extrapolated:
+// that overshot 100 ms attacks and tracked real singing worse.
+float NoteSegmenter::velocityLevel(std::int64_t t) const {
+    const float early = maxLevel(t, t + frames(30.0f));
+    const float peak = maxLevel(t, newest_);
+    return peak - early > kStillRisingDb ? peak : early;
+}
+
 void NoteSegmenter::startNote(std::int64_t t, ExprEvent* out, int& n, bool legato, int oldNote, int knownNote) {
     int newNote = knownNote;
     if (newNote < 0) {
@@ -295,8 +308,10 @@ void NoteSegmenter::startNote(std::int64_t t, ExprEvent* out, int& n, bool legat
         newNote = static_cast<int>(std::lround(pitch - tuningOffset()));
     }
     if (legato && newNote == oldNote) return;  // settled back on the same note
-    const float v = std::pow(mapRange(maxLevel(t, t + frames(30.0f)), rt_.velMinDb, rt_.velMaxDb),
-                             std::max(0.1f, rt_.velCurve));
+    const float level = velocityLevel(t);
+    float v = std::pow(mapRange(level, rt_.velMinDb, rt_.velMaxDb), std::max(0.1f, rt_.velCurve));
+    // Anything above the gate is heard: never let it fall to velocity 1.
+    v = std::max(v, kMinVelocity + kQuietVelocitySpan * mapRange(level, rt_.gateDb, rt_.velMinDb));
     // YIN may still be unvoiced on the attack frame: take the first pitch after it.
     float sm = smoothMidi(t);
     for (std::int64_t i = t + 1; std::isnan(sm) && i <= newest_; ++i) sm = smoothMidi(i);
