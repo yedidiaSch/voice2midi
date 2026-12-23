@@ -1,6 +1,18 @@
 cmake_minimum_required(VERSION 3.22)
 project(Voice2Midi VERSION 0.1.0 LANGUAGES C CXX)
 
+# ---------------- product identity ----------------
+# The only place the names and IDs are defined (the version is in project() above).
+# Packages, installers and workflows derive theirs from these.
+set(V2M_PRODUCT_NAME "Voice2Midi")
+set(V2M_COMPANY_NAME "toneDetector")
+set(V2M_BUNDLE_ID "com.tonedetector.voice2midi") # also the installer IDs
+set(V2M_MANUFACTURER_CODE Tndt)
+set(V2M_PLUGIN_CODE V2md)
+
+# Release builds on Windows must not need the Visual C++ redistributable.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -113,11 +125,11 @@ if(V2M_BUILD_PLUGIN AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/JUCE/CMak
   option(V2M_COPY_PLUGIN "Install the plugin into the user's plugin folder after building" ${V2M_COPY_DEFAULT})
 
   juce_add_plugin(Voice2Midi
-    PRODUCT_NAME "Voice2Midi"
-    COMPANY_NAME "toneDetector"
-    BUNDLE_ID "com.tonedetector.voice2midi"
-    PLUGIN_MANUFACTURER_CODE Tndt
-    PLUGIN_CODE V2md
+    PRODUCT_NAME "${V2M_PRODUCT_NAME}"
+    COMPANY_NAME "${V2M_COMPANY_NAME}"
+    BUNDLE_ID "${V2M_BUNDLE_ID}"
+    PLUGIN_MANUFACTURER_CODE ${V2M_MANUFACTURER_CODE}
+    PLUGIN_CODE ${V2M_PLUGIN_CODE}
     FORMATS ${V2M_FORMATS}
     MICROPHONE_PERMISSION_ENABLED TRUE # macOS standalone gets no input without it
     IS_SYNTH FALSE
@@ -132,6 +144,7 @@ if(V2M_BUILD_PLUGIN AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/JUCE/CMak
     src/plugin/PluginProcessor.cpp
     src/plugin/PluginEditor.cpp)
   target_compile_definitions(Voice2Midi PUBLIC
+    V2M_PRODUCT_NAME="${V2M_PRODUCT_NAME}"
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
     JUCE_VST3_CAN_REPLACE_VST2=0
@@ -147,12 +160,20 @@ if(V2M_BUILD_PLUGIN AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/JUCE/CMak
     src/plugin/PluginProcessor.cpp
     src/plugin/PluginEditor.cpp)
   target_compile_definitions(editor_snapshot PRIVATE
+    V2M_PRODUCT_NAME="${V2M_PRODUCT_NAME}"
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
     JUCE_MODAL_LOOPS_PERMITTED=1) # to run the editor's timers for a moment
   target_link_libraries(editor_snapshot
     PRIVATE v2m_core juce::juce_audio_utils juce::juce_audio_processors
     PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
+
+  # Packaging: `cmake -DCONFIG=Release -P <build>/package.cmake` after a build.
+  string(TOLOWER "${V2M_PRODUCT_NAME}" V2M_FILE_STEM)
+  string(REPLACE " " "-" V2M_FILE_STEM "${V2M_FILE_STEM}")
+  set(V2M_ARTEFACTS "${CMAKE_CURRENT_BINARY_DIR}/Voice2Midi_artefacts")
+  configure_file(cmake/package.cmake.in "${CMAKE_BINARY_DIR}/package.cmake" @ONLY)
+  configure_file(cmake/product.env.in "${CMAKE_BINARY_DIR}/product.env" @ONLY NEWLINE_STYLE LF) # bash reads it
 elseif(V2M_BUILD_PLUGIN)
   message(WARNING "third_party/JUCE not found: plugin disabled. Clone JUCE 8 there to enable.")
 endif()

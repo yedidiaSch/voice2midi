@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Filled in by cmake/package.cmake.in. The package is UNSIGNED. -->
+<installer-gui-script minSpecVersion="2">
+    <title>@PRODUCT@ @VERSION@</title>
+    <license file="LICENSE" mime-type="text/plain"/>
+    <options customize="allow" require-scripts="false" hostArchitectures="@HOST_ARCHS@"/>
+    <domains enable_localSystem="true"/>
+    <volume-check>
+        <allowed-os-versions>
+            <os-version min="@MIN_MACOS@"/>
+        </allowed-os-versions>
+    </volume-check>
+    <choices-outline>
+        <line choice="vst3"/>
+        <line choice="au"/>
+        <line choice="app"/>
+        <line choice="docs"/>
+    </choices-outline>
+    <choice id="vst3" title="VST3 plugin"><pkg-ref id="@BUNDLE_ID@.vst3.pkg"/></choice>
+    <choice id="au" title="Audio Unit plugin"><pkg-ref id="@BUNDLE_ID@.au.pkg"/></choice>
+    <choice id="app" title="Standalone application"><pkg-ref id="@BUNDLE_ID@.app.pkg"/></choice>
+    <choice id="docs" title="Licence and install notes" enabled="false"><pkg-ref id="@BUNDLE_ID@.docs.pkg"/></choice>
+    <pkg-ref id="@BUNDLE_ID@.vst3.pkg">vst3.pkg</pkg-ref>
+    <pkg-ref id="@BUNDLE_ID@.au.pkg">au.pkg</pkg-ref>
+    <pkg-ref id="@BUNDLE_ID@.app.pkg">app.pkg</pkg-ref>
+    <pkg-ref id="@BUNDLE_ID@.docs.pkg">docs.pkg</pkg-ref>
+</installer-gui-script>

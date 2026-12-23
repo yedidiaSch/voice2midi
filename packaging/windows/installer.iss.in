@@ -1,0 +1,34 @@
+; Inno Setup 6. Filled in by cmake/package.cmake.in. The installer is UNSIGNED
+; (signing is added in v2m_sign() in cmake/package.cmake.in).
+[Setup]
+AppId=@BUNDLE_ID@
+AppName=@PRODUCT@
+AppVersion=@VERSION@
+AppPublisher=@COMPANY@
+DefaultDirName={autopf}\@PRODUCT@
+DisableProgramGroupPage=yes
+LicenseFile=@STAGE_NATIVE@\LICENSE
+OutputDir=@OUT_NATIVE@
+OutputBaseFilename=@STEM@-@VERSION@-windows-x64-setup
+PrivilegesRequired=admin
+ArchitecturesAllowed=x64
+ArchitecturesInstallIn64BitMode=x64
+Compression=lzma2
+SolidCompression=yes
+
+[Types]
+Name: "full"; Description: "Full installation"
+Name: "custom"; Description: "Custom installation"; Flags: iscustom
+
+[Components]
+Name: "vst3"; Description: "VST3 plugin"; Types: full custom
+Name: "app"; Description: "Standalone application"; Types: full custom
+
+[Files]
+Source: "@STAGE_NATIVE@\@PRODUCT@.vst3\*"; DestDir: "{commoncf64}\VST3\@PRODUCT@.vst3"; Components: vst3; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "@STAGE_NATIVE@\@PRODUCT@.exe"; DestDir: "{app}"; Components: app; Flags: ignoreversion
+Source: "@STAGE_NATIVE@\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "@STAGE_NATIVE@\INSTALL.md"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{autoprograms}\@PRODUCT@"; Filename: "{app}\@PRODUCT@.exe"; Components: app
