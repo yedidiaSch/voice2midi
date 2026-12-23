@@ -50,6 +50,7 @@ private:
     bool onsetAt(std::int64_t t) const;
     float maxLevel(std::int64_t a, std::int64_t b) const;
     float velocityLevel(std::int64_t t) const;
+    bool stillAttacking(std::int64_t t) const;
     float minLevel(std::int64_t a, std::int64_t b) const;
     int frames(float ms) const;
 
