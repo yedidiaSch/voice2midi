@@ -24,6 +24,7 @@ private:
     juce::ComboBox presetBox_;
     juce::TextButton studioButton_{"Studio"}, liveButton_{"Live"};
     std::unique_ptr<juce::ParameterAttachment> modeLink_;  // destroyed before the buttons
+    juce::TooltipWindow tooltips_{this, 600};              // without one, tooltips never show
 
     v2m_ui::PitchDisplay pitch_;
     juce::Slider strictness_{juce::Slider::RotaryHorizontalVerticalDrag, juce::Slider::TextBoxBelow};

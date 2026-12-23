@@ -99,7 +99,15 @@ void Voice2MidiEditor::timerCallback() {
 
     const float gate = value("gate");
     const double latencyMs = eng.latencySamples() / eng.sampleRate() * 1000.0;
-    pitch_.update(eng.currentNote(), eng.currentMidi(), value("a4"), "latency " + juce::String(latencyMs, 1) + " ms");
+    // Live reports 0 ms to the host, but notes still take a moment to be recognised.
+    pitch_.update(eng.currentNote(), eng.currentMidi(), value("a4"),
+                  live_ ? juce::String("no audio delay added") : "latency " + juce::String(latencyMs, 1) + " ms");
+
+    // Grey out the settings the selected output mode does not use.
+    const bool mono = value("mode") > 0.5f;
+    midiPage_.setRowEnabled("mpeBend", !mono);
+    for (const char* id : {"monoBend", "monoCh"}) midiPage_.setRowEnabled(id, mono);
+    dynamicsPage_.setRowEnabled("dynDest", mono);
     meter_.update(eng.currentLevelDb(), gate);
     trace_.update(gate, static_cast<int>(value("transpose")));
 

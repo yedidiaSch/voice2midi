@@ -145,6 +145,7 @@ bool Voice2MidiProcessor::isBusesLayoutSupported(const BusesLayout& layouts) con
 void Voice2MidiProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi) {
     juce::ScopedNoDenormals noDenormals;
     midi.clear();
+    bypassed_ = false;
 
     const auto rt = runtimeFromParams();
     if (!(rt == lastRt_)) {
@@ -171,8 +172,32 @@ void Voice2MidiProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
         engine_.process(m, len, sink);
     }
 
-    // Audio pass-through, delayed by the reported latency so it stays aligned.
-    const bool monitor = pf(apvts_, "monitor") > 0.5f;
+    passThrough(buffer, pf(apvts_, "monitor") > 0.5f);
+}
+
+void Voice2MidiProcessor::processBlockBypassed(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi) {
+    juce::ScopedNoDenormals noDenormals;
+    midi.clear();
+    if (!bypassed_) {
+        bypassed_ = true;
+        engine_.reset();  // queues the note-offs; real-time safe
+    }
+    BufferSink sink;
+    sink.out = &midi;
+    const int n = buffer.getNumSamples();
+    for (int start = 0; start < n; start += maxBlock_) {
+        const int len = std::min(maxBlock_, n - start);
+        mono_.clear(0, 0, len);  // silence: nothing new starts
+        sink.base = start;
+        engine_.process(mono_.getReadPointer(0), len, sink);
+    }
+    passThrough(buffer, true);
+}
+
+// Audio pass-through, delayed by the reported latency so it stays aligned.
+void Voice2MidiProcessor::passThrough(juce::AudioBuffer<float>& buffer, bool audible) {
+    const int numIn = getTotalNumInputChannels(), numOut = getTotalNumOutputChannels();
+    const int n = buffer.getNumSamples();
     const int dlen = delay_.getNumSamples();
     // Descending order: an output fed from a lower input channel reads it
     // before that channel is overwritten in place.
@@ -186,7 +211,7 @@ void Voice2MidiProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
             d[pos] = x;  // write first: a ring of L+1 then delays by exactly L, also L = 0
             if (++pos == dlen) pos = 0;
             const float y = d[pos];
-            io[i] = monitor ? y : 0.0f;
+            io[i] = audible ? y : 0.0f;
         }
     }
     delayPos_ = dlen > 0 ? (delayPos_ + n) % dlen : 0;
