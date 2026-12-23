@@ -159,8 +159,9 @@ jobs:
           path: dist
           if-no-files-found: error
 
-  # Compares note accuracy on real singing between the PR and its base commit.
-  # Skips itself while tools/v2m_eval.py has no `gate` subcommand.
+  # Compares pitch, dynamics and note accuracy on real singing between the PR and
+  # its base commit. Both builds are scored by the PR's copy of v2m_eval.py, so the
+  # baseline has the same metrics.
   accuracy:
     name: accuracy gate
     if: github.event_name == 'pull_request'
@@ -169,30 +170,18 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Check for the gate command
-        id: gate
-        run: |
-          if python3 tools/v2m_eval.py gate --help > /dev/null 2>&1; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::tools/v2m_eval.py has no 'gate' command; accuracy gate skipped"
-          fi
-
       - uses: actions/checkout@v5
-        if: steps.gate.outputs.available == 'true'
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           path: base
 
       - name: Cache vocadito
-        if: steps.gate.outputs.available == 'true'
         uses: actions/cache@v5
         with:
           path: eval-data/downloads
           key: vocadito-zenodo-5578807-v1
 
       - name: Prepare vocadito (CC BY 4.0)
-        if: steps.gate.outputs.available == 'true'
         run: |
           mkdir -p eval-data/downloads eval-data/vocadito-raw
           if [ ! -f eval-data/downloads/vocadito.zip ]; then
@@ -204,7 +193,6 @@ jobs:
           python3 tools/v2m_eval.py prepare vocadito eval-data/vocadito-raw
 
       - name: Build wav2mid (base and PR)
-        if: steps.gate.outputs.available == 'true'
         run: |
           for pair in "base build-base" ". build-new"; do
             read -r src out <<< "$pair"
@@ -213,7 +201,6 @@ jobs:
           done
 
       - name: Gate
-        if: steps.gate.outputs.available == 'true'
         run: |
           python3 tools/v2m_eval.py run --set vocadito --wav2mid build-base/wav2mid --out base.json
           python3 tools/v2m_eval.py run --set vocadito --wav2mid build-new/wav2mid --out new.json
