@@ -8,8 +8,10 @@
 #include <limits>
 #include <numbers>
 #include <random>
+#include <string>
 #include <vector>
 
+#include "dsp/yin.hpp"
 #include "engine/voice_to_midi.hpp"
 
 static int gFailures = 0, gChecks = 0, gDefects = 0;
@@ -166,7 +168,7 @@ static void testBadSamples() {
         feed(v, first, s, 512);
         feed(v, phrase(48000), s, 512);
         std::printf("  after one %s sample: %zu of 3 notes\n", std::isnan(bad) ? "NaN" : "Inf", noteOns(s.ev).size());
-        PROBE(noteOns(s.ev).size() == 3, "one NaN/Inf input sample mutes the engine until prepare() (DC blocker in feature_analyzer.cpp)");
+        CHECK(noteOns(s.ev).size() == 3);
     }
 }
 
@@ -275,7 +277,293 @@ static void testPrepareMidNote() {
     CHECK(hanging(s.ev) == 1);
     v.prepare(48000, Settings{});
     feed(v, std::vector<float>(48000, 0.0f), s, 512);
-    PROBE(hanging(s.ev) == 0, "prepare() during a note never sends its note-off (stuck note on Instrument/Lookahead change)");
+    CHECK(hanging(s.ev) == 0);
+}
+
+// Voice with arbitrary pitch (MIDI) and amplitude over time.
+template <class P, class A>
+static void voice(std::vector<float>& x, double sr, double seconds, P pitch, A amp) {
+    const auto n = static_cast<std::size_t>(seconds * sr);
+    double phase = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double t = static_cast<double>(i) / sr;
+        phase += 2 * std::numbers::pi * 440.0 * std::exp2((pitch(t) - 69.0) / 12.0) / sr;
+        const double env = std::min({1.0, t / 0.01, (seconds - t) / 0.01});
+        double s = 0;
+        for (int h = 1; h <= 4; ++h) s += std::sin(h * phase) / h;
+        x.push_back(static_cast<float>(amp(t) * env * s * 0.6));
+    }
+}
+
+static std::vector<MidiEvent> run(const std::vector<float>& x, double sr, const Settings& s, int block) {
+    Voice2Midi v;
+    v.prepare(sr, s);
+    Sink sink;
+    feed(v, x, sink, block);
+    CHECK(!sink.badOffsets);
+    return sink.ev;
+}
+
+static std::vector<int> velocities(const std::vector<MidiEvent>& ev) {
+    std::vector<int> out;
+    for (const auto& e : ev)
+        if ((e.bytes[0] & 0xF0) == 0x90 && e.bytes[2]) out.push_back(e.bytes[2]);
+    return out;
+}
+
+static Settings mode(bool live) {
+    Settings s;
+    s.live = live;
+    return s;
+}
+
+// Hosts call prepareToPlay() or reset() several times in a row; the note-off
+// queued by the first call must survive the second.
+static void testDoublePrepare() {
+    std::vector<float> x;
+    rest(x, 48000, 0.1);
+    tone_(x, 48000, 0.6, 60, 0.3);
+    x.resize(24000);
+    for (bool live : {false, true}) {
+        for (bool useReset : {false, true}) {
+            Voice2Midi v;
+            v.prepare(48000, mode(live));
+            Sink s;
+            feed(v, x, s, 512);
+            CHECK(hanging(s.ev) == 1);
+            for (int i = 0; i < 2; ++i) {
+                if (useReset) v.reset();
+                else v.prepare(48000, mode(live));
+            }
+            feed(v, std::vector<float>(48000, 0.0f), s, 512);
+            const std::string what = std::string(live ? "Live" : "Studio") + ": " + (useReset ? "reset()" : "prepare()") +
+                                     " twice during a note loses the note-off (queue_.clear() in Voice2Midi::reset)";
+            PROBE(hanging(s.ev) == 0, what.c_str());
+        }
+    }
+}
+
+// Switching segmenter, output mode and channel through prepare() during a note.
+static void testReconfigureMidNote() {
+    std::vector<float> x;
+    rest(x, 48000, 0.1);
+    tone_(x, 48000, 0.6, 60, 0.3);
+    x.resize(24000);
+    for (bool live : {false, true}) {
+        Voice2Midi v;
+        v.prepare(48000, mode(live));
+        Sink s;
+        feed(v, x, s, 512);
+        Settings next = mode(!live);
+        next.rt.mode = OutputMode::Mono;
+        next.rt.monoChannel = 5;
+        next.rt.transpose = 7;
+        v.prepare(48000, next);
+        feed(v, std::vector<float>(48000, 0.0f), s, 512);
+        CHECK(hanging(s.ev) == 0 && wellFormed(s.ev));
+    }
+}
+
+static void testLiveRatesAndPresets() {
+    for (double sr : {22050.0, 44100.0, 48000.0, 96000.0, 192000.0}) {
+        for (const auto& preset : kPresets) {
+            Settings st = mode(true);
+            st.minHz = preset.minHz;
+            st.maxHz = preset.maxHz;
+            std::vector<float> x;
+            rest(x, sr, 0.1);
+            for (int m : {60, 64, 67}) { tone_(x, sr, 0.4, m, 0.3); rest(x, sr, 0.2); }
+            const auto ev = run(x, sr, st, 441);
+            const bool ok = noteOns(ev) == std::vector<int>{60, 64, 67} && hanging(ev) == 0 && wellFormed(ev);
+            if (!ok) {
+                std::printf("  live sr %.0f %s: hanging %d, notes", sr, preset.name, hanging(ev));
+                for (int m : noteOns(ev)) std::printf(" %d", m);
+                std::printf("\n");
+            }
+            CHECK(ok);
+        }
+    }
+    Voice2Midi v;
+    v.prepare(48000, mode(true));
+    CHECK(v.latencySamples() == 0);
+}
+
+// The same audio must give the same MIDI whatever the host's block size.
+static void testBlockInvariance() {
+    std::vector<float> x;
+    rest(x, 48000, 0.1);
+    voice(x, 48000, 2.0, [](double t) { return 55 + 5 * std::min(1.0, std::max(0.0, t - 0.8) / 0.2); },
+          [](double t) { return 0.05 + 0.3 * std::sin(std::numbers::pi * t / 2.0); });
+    rest(x, 48000, 0.5);
+    for (bool live : {false, true}) {
+        const auto a = run(x, 48000, mode(live), 1);
+        for (int block : {37, 512, 4096}) {
+            const auto b = run(x, 48000, mode(live), block);
+            CHECK(a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](const MidiEvent& p, const MidiEvent& q) {
+                      return p.time == q.time && p.size == q.size && std::equal(p.bytes, p.bytes + p.size, q.bytes);
+                  }));
+        }
+    }
+}
+
+// Product rule: louder singing gives higher velocity, in both modes, also when
+// the note swells in slowly as voices do.
+static void testDynamics() {
+    for (double attack : {0.01, 0.08}) {
+        for (bool live : {false, true}) {
+            std::vector<float> x;
+            rest(x, 48000, 0.1);
+            for (double a : {0.03, 0.12, 0.5}) {
+                voice(x, 48000, 0.5, [](double) { return 60.0; }, [&](double t) { return a * std::min(1.0, t / attack); });
+                rest(x, 48000, 0.3);
+            }
+            const auto ev = run(x, 48000, mode(live), 512);
+            const auto vel = velocities(ev);
+            std::printf("  %s attack %.0f ms: %zu notes, velocities", live ? "live" : "studio", attack * 1000, vel.size());
+            for (int q : vel) std::printf(" %d", q);
+            std::printf("\n");
+            CHECK(vel.size() == 3 && vel[0] < vel[1] && vel[1] < vel[2]);
+        }
+    }
+}
+
+// Note + bend (Mono mode, bend range 2) heard at a sample time; 0 when silent.
+static double heardAt(const std::vector<MidiEvent>& ev, std::int64_t t) {
+    double bend = 0;
+    int note = -1;
+    for (const auto& e : ev) {
+        if (e.time > t) break;
+        const int status = e.bytes[0] & 0xF0;
+        if (status == 0xE0) bend = ((e.bytes[1] | e.bytes[2] << 7) - 8192) / 8192.0 * 2;
+        if (status == 0x90 && e.bytes[2]) note = e.bytes[1];
+        else if (status == 0x80 && e.bytes[1] == note) note = -1;
+    }
+    return note < 0 ? 0.0 : note + bend;
+}
+
+// Default strictness: vibrato stays one note, a scoop up lands on the target.
+static void testVibratoAndScoop() {
+    for (bool live : {false, true}) {
+        for (double depth : {0.5, 0.8}) {
+            std::vector<float> x;
+            rest(x, 48000, 0.1);
+            voice(x, 48000, 3.0, [&](double t) { return 62 + depth * std::sin(2 * std::numbers::pi * 5.5 * t); },
+                  [](double) { return 0.3; });
+            rest(x, 48000, 0.4);
+            const auto ev = run(x, 48000, mode(live), 512);
+            std::printf("  %s vibrato +-%.0f cents: %zu notes\n", live ? "live" : "studio", depth * 100, noteOns(ev).size());
+            CHECK(hanging(ev) == 0);
+            if (depth < 0.6) CHECK(noteOns(ev) == std::vector<int>{62});
+            else PROBE(noteOns(ev).size() == 1, "+-80 cent vibrato at default strictness splits into several notes");
+        }
+        for (double from : {1.0, 2.0, 3.0}) {
+            std::vector<float> x;
+            rest(x, 48000, 0.1);
+            voice(x, 48000, 1.0, [&](double t) { return 62 - from * std::max(0.0, 1.0 - t / 0.15); }, [](double) { return 0.3; });
+            rest(x, 48000, 0.4);
+            Settings st = mode(live);
+            st.rt.mode = OutputMode::Mono;
+            const auto ev = run(x, 48000, st, 512);
+            const double end = heardAt(ev, static_cast<std::int64_t>(0.8 * 48000));
+            std::printf("  %s scoop from -%.0f st: notes", live ? "live" : "studio", from);
+            for (int m : noteOns(ev)) std::printf(" %d", m);
+            std::printf(", heard %.2f at 0.8 s\n", end);
+            CHECK(std::fabs(end - 62) < 0.15 && hanging(ev) == 0);
+            // Live is causal and may keep the note it opened on; Studio looks ahead.
+            if (!live) PROBE(noteOns(ev) == std::vector<int>{62}, "Studio: a 150 ms scoop gives two notes (61 then 62) instead of one");
+        }
+    }
+}
+
+// Auto-tune changes note names only: note + bend stays the sung pitch.
+static void testAutoTune() {
+    for (double cents : {-40.0, 40.0, 50.0}) {
+        std::vector<float> x;
+        rest(x, 48000, 0.1);
+        const std::vector<int> song{60, 62, 64, 65, 67, 65, 64, 62, 60, 62, 64, 60};
+        for (int m : song) {
+            voice(x, 48000, 0.5, [&](double) { return m + cents / 100; }, [](double) { return 0.3; });
+            rest(x, 48000, 0.2);
+        }
+        Settings st;
+        st.rt.autoTune = true;
+        st.rt.mode = OutputMode::Mono;
+        st.rt.monoBendRange = 2;
+        const auto ev = run(x, 48000, st, 512);
+        double worst = 0;
+        for (std::size_t k = 0; k < song.size(); ++k) {  // middle of each note
+            const auto t = static_cast<std::int64_t>((0.1 + 0.7 * static_cast<double>(k) + 0.3) * 48000);
+            worst = std::max(worst, std::fabs(heardAt(ev, t) - (song[k] + cents / 100)));
+        }
+        std::printf("  auto-tune %+.0f cents: %zu notes, worst note+bend error %.0f cents\n", cents, noteOns(ev).size(), worst * 100);
+        CHECK(noteOns(ev).size() == song.size() && hanging(ev) == 0);
+        CHECK(worst < 0.15);
+    }
+}
+
+// The FFT difference function must find the same pitch as the direct loop.
+static void testFftYin() {
+    std::mt19937 rng(3);
+    std::uniform_real_distribution<float> u(0.0f, 1.0f);
+    int frames = 0, disagree = 0;
+    for (float sr : {22050.0f, 44100.0f, 48000.0f, 96000.0f, 192000.0f}) {
+        YinConfig c;
+        c.sampleRate = sr;
+        c.minHz = 70;
+        c.maxHz = 1500;
+        c.window = static_cast<std::size_t>(sr * 0.02f);
+        YinDetector fast(c);
+        c.directDifference = true;
+        YinDetector slow(c);
+        std::vector<float> f(fast.frameSize() + 1);
+        for (int i = 0; i < 200; ++i) {
+            const float hz = 75.0f * std::pow(18.0f, u(rng)), amp = std::pow(10.0f, -4.0f * u(rng)), noise = 0.05f * u(rng);
+            for (std::size_t n = 0; n < f.size(); ++n) {
+                const float w = 2.0f * std::numbers::pi_v<float> * hz * static_cast<float>(n) / sr;
+                f[n] = amp * (std::sin(w) + 0.5f * std::sin(2 * w) + noise * (u(rng) - 0.5f));
+            }
+            const auto a = fast.process(f.data()), b = slow.process(f.data());
+            ++frames;
+            if (a.voiced != b.voiced || (a.voiced && std::fabs(12 * std::log2(a.frequency / b.frequency)) > 0.05f)) ++disagree;
+        }
+    }
+    std::printf("  FFT vs direct YIN: %d of %d frames disagree\n", disagree, frames);
+    CHECK(disagree == 0);
+}
+
+// Live mode under random blocks and settings changes: never a hanging note.
+static void testLiveChurn() {
+    std::mt19937 rng(23);
+    auto pick = [&](int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi)(rng); };
+    std::vector<float> x;
+    for (int i = 0; i < 80; ++i) {
+        tone_(x, 48000, pick(2, 30) / 100.0, pick(40, 80), pick(2, 90) / 100.0);
+        if (pick(0, 1)) rest(x, 48000, pick(1, 15) / 100.0);
+    }
+    rest(x, 48000, 0.5);
+    Voice2Midi v;
+    v.prepare(48000, mode(true));
+    Sink s;
+    for (std::size_t pos = 0; pos < x.size();) {
+        const int n = static_cast<int>(std::min<std::size_t>(static_cast<std::size_t>(pick(0, 3000)), x.size() - pos));
+        if (pick(0, 9) == 0) {
+            RuntimeSettings r;
+            r.mode = pick(0, 1) ? OutputMode::Mpe : OutputMode::Mono;
+            r.legato = pick(0, 1) ? LegatoMode::Retrigger : LegatoMode::Glide;
+            r.transpose = pick(-36, 36);
+            r.monoChannel = pick(1, 16);
+            r.strictness = static_cast<float>(pick(0, 10)) / 10.0f;
+            r.onsetSensitivity = static_cast<float>(pick(0, 10)) / 10.0f;
+            v.setRuntime(r);
+        }
+        s.blockSize = n;
+        v.process(x.data() + pos, n, s);
+        s.blockStart += n;
+        pos += static_cast<std::size_t>(n);
+    }
+    std::printf("  live churn: %zu note-ons, hanging %d\n", noteOns(s.ev).size(), hanging(s.ev));
+    CHECK(noteOns(s.ev).size() > 20);
+    CHECK(hanging(s.ev) == 0 && wellFormed(s.ev) && !s.badOffsets);
 }
 
 // One huge block, as an offline caller might pass.
@@ -302,6 +590,15 @@ int main() {
     testRuntimeChurn();
     testPrepareMidNote();
     testHugeBlock();
+    testDoublePrepare();
+    testReconfigureMidNote();
+    testLiveRatesAndPresets();
+    testBlockInvariance();
+    testDynamics();
+    testVibratoAndScoop();
+    testAutoTune();
+    testFftYin();
+    testLiveChurn();
     std::printf("%d/%d checks passed, %d known defects\n", gChecks - gFailures, gChecks, gDefects);
     return gFailures == 0 ? 0 : 1;
 }
