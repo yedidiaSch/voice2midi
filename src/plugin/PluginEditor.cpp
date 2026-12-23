@@ -1,133 +1,133 @@
 #include "PluginEditor.h"
 
-#include <cmath>
+#include "ui/factory_presets.hpp"
 
-namespace {
-const juce::Colour kBg{0xff15171c}, kPanel{0xff1e2128}, kAccent{0xff4fc3f7}, kNote{0xffffb74d}, kText{0xffe8eaed};
-}
+using namespace v2m_ui;
 
-// ---------------- PitchTrace ----------------
-void PitchTrace::push(const tone::TracePoint& p) {
-    hist_[head_] = p;
-    head_ = (head_ + 1) % hist_.size();
-    if (p.midi > 0) centre_ += 0.002f * (p.midi - centre_);  // slowly follow the singer
-}
+Voice2MidiEditor::Voice2MidiEditor(Voice2MidiProcessor& p)
+    : AudioProcessorEditor(p),
+      proc_(p),
+      strictnessLink_(p.params(), "strict", strictness_),
+      gate_(p.params(), "gate"),
+      dynamicsPage_(p.params(), {"velMin", "velMax", "velCurve", "sendTimbre", "dynMin", "dynMax", "dynDest", "sendDyn"}),
+      notesPage_(p.params(), {"legato", "sens", "minNote", "gap", "sendBend"}),
+      midiPage_(p.params(), {"mode", "mpeBend", "monoBend", "monoCh", "transpose"}),
+      setupPage_(p.params(), {"preset", "a4", "lookahead", "monitor"}) {
+    look_.setColour(juce::Slider::rotarySliderFillColourId, kNote);
+    look_.setColour(juce::Slider::thumbColourId, kAccent);
+    look_.setColour(juce::Slider::trackColourId, kAccent.withAlpha(0.6f));
+    setLookAndFeel(&look_);
 
-void PitchTrace::paint(juce::Graphics& g) {
-    const auto b = getLocalBounds().toFloat();
-    g.setColour(kPanel);
-    g.fillRoundedRectangle(b, 6.0f);
-    const float span = 30.0f;  // semitones visible
-    const float lo = std::round(centre_) - span / 2;
-    auto yOf = [&](float midi) { return b.getBottom() - (midi - lo) / span * b.getHeight(); };
+    for (int i = 0; i < kNumFactoryPresets; ++i) presetBox_.addItem(kFactoryPresets[i].name, i + 1);
+    presetBox_.setTextWhenNothingSelected("Custom");
+    presetBox_.setTitle("Factory preset");
+    presetBox_.onChange = [this] { applyFactoryPreset(proc_.params(), presetBox_.getSelectedId() - 1); };
+    presetBox_.setSelectedId(matchingFactoryPreset(p.params()) + 1, juce::dontSendNotification);
 
-    // Semitone grid, C lines brighter.
-    for (int m = static_cast<int>(lo); m <= static_cast<int>(lo + span); ++m) {
-        g.setColour(juce::Colours::white.withAlpha(m % 12 == 0 ? 0.18f : 0.05f));
-        g.drawHorizontalLine(static_cast<int>(yOf(static_cast<float>(m))), b.getX(), b.getRight());
-        if (m % 12 == 0) {
-            g.setColour(juce::Colours::white.withAlpha(0.4f));
-            g.setFont(11.0f);
-            g.drawText("C" + juce::String(m / 12 - 1), static_cast<int>(b.getX()) + 4, static_cast<int>(yOf(static_cast<float>(m))) - 13, 30, 12,
-                       juce::Justification::left);
-        }
-    }
+    strictness_.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 70, 22);
+    strictness_.setTitle("Note Strictness");
 
-    const std::size_t N = hist_.size();
-    const float dx = b.getWidth() / static_cast<float>(N);
-    // Note bars.
-    g.setColour(kNote.withAlpha(0.55f));
-    for (std::size_t i = 0; i < N; ++i) {
-        const auto& p = hist_[(head_ + i) % N];
-        if (p.note < 0) continue;
-        g.fillRect(b.getX() + static_cast<float>(i) * dx, yOf(p.note + 0.4f), dx + 0.5f, yOf(p.note - 0.4f) - yOf(p.note + 0.4f));
-    }
-    // Raw pitch line.
-    g.setColour(kAccent);
-    juce::Path path;
-    bool drawing = false;
-    for (std::size_t i = 0; i < N; ++i) {
-        const auto& p = hist_[(head_ + i) % N];
-        const float x = b.getX() + static_cast<float>(i) * dx;
-        if (p.midi <= 0 || p.levelDb < -60) { drawing = false; continue; }
-        if (!drawing) path.startNewSubPath(x, yOf(p.midi));
-        else path.lineTo(x, yOf(p.midi));
-        drawing = true;
-    }
-    g.strokePath(path, juce::PathStrokeType(1.6f));
-}
+    gate_.setLabelWidth(40);
 
-// ---------------- Editor ----------------
-Voice2MidiEditor::Voice2MidiEditor(Voice2MidiProcessor& p) : AudioProcessorEditor(p), proc_(p), params_(p) {
-    addAndMakeVisible(trace_);
-    addAndMakeVisible(params_);
+    tabs_.addTab("Dynamics", kPanel, &dynamicsPage_, false);
+    tabs_.addTab("Notes", kPanel, &notesPage_, false);
+    tabs_.addTab("MIDI Output", kPanel, &midiPage_, false);
+    tabs_.addTab("Setup", kPanel, &setupPage_, false);
+    tabs_.setOutline(0);
+
+    for (juce::Component* c : {static_cast<juce::Component*>(&presetBox_), static_cast<juce::Component*>(&pitch_),
+                               static_cast<juce::Component*>(&strictness_), static_cast<juce::Component*>(&meter_),
+                               static_cast<juce::Component*>(&gate_), static_cast<juce::Component*>(&trace_),
+                               static_cast<juce::Component*>(&tabs_)})
+        addAndMakeVisible(c);
+
+    // Discard frames queued while no editor was open.
+    while (proc_.engine().trace().pop(scratch_.data(), scratch_.size()) == scratch_.size()) {}
+
     setResizable(true, true);
-    setResizeLimits(640, 520, 1600, 1400);
-    setSize(820, 720);
+    setResizeLimits(720, 620, 1600, 1400);
+    setSize(860, 700);
+    timerCallback();
     startTimerHz(60);
 }
 
-Voice2MidiEditor::~Voice2MidiEditor() { stopTimer(); }
+Voice2MidiEditor::~Voice2MidiEditor() {
+    stopTimer();
+    setLookAndFeel(nullptr);
+}
+
+float Voice2MidiEditor::value(const char* id) const { return proc_.params().getRawParameterValue(id)->load(); }
 
 void Voice2MidiEditor::timerCallback() {
     auto& eng = proc_.engine();
     const std::size_t n = eng.trace().pop(scratch_.data(), scratch_.size());
     for (std::size_t i = 0; i < n; ++i) trace_.push(scratch_[i]);
-    note_ = eng.currentNote();
-    liveMidi_ = eng.currentMidi();
-    level_ = eng.currentLevelDb();
-    namer_.a4Hz = proc_.params().getRawParameterValue("a4")->load();
-    trace_.repaint();
-    repaint(getLocalBounds().removeFromTop(110));
+
+    const float gate = value("gate");
+    const double latencyMs = eng.latencySamples() / eng.sampleRate() * 1000.0;
+    pitch_.update(eng.currentNote(), eng.currentMidi(), value("a4"), "latency " + juce::String(latencyMs, 1) + " ms");
+    meter_.update(eng.currentLevelDb(), gate);
+    trace_.update(gate, static_cast<int>(value("transpose")));
+
+    // Follow host automation, restored state and manual edits.
+    if (!presetBox_.isPopupActive()) {
+        const int id = matchingFactoryPreset(proc_.params()) + 1;
+        if (id != presetBox_.getSelectedId()) presetBox_.setSelectedId(id, juce::dontSendNotification);
+    }
+
+    // Strictness only acts on Retrigger legato.
+    const bool glide = value("legato") > 0.5f;
+    if (glide != glide_) {
+        glide_ = glide;
+        strictness_.setAlpha(glide ? 0.35f : 1.0f);
+        repaint(knobPanel_);
+    }
 }
 
 void Voice2MidiEditor::paint(juce::Graphics& g) {
     g.fillAll(kBg);
-    auto top = getLocalBounds().removeFromTop(110).reduced(14, 10);
 
-    // Output note (what the MIDI says).
-    g.setColour(note_ >= 0 ? kNote : kText.withAlpha(0.25f));
-    g.setFont(juce::FontOptions(64.0f, juce::Font::bold));
-    g.drawText(note_ >= 0 ? juce::String(namer_.name(note_)) : juce::String("--"), top.removeFromLeft(190), juce::Justification::centredLeft);
-
-    // Live pitch + cents.
-    auto info = top.removeFromLeft(260);
     g.setColour(kText);
-    g.setFont(juce::FontOptions(18.0f));
-    if (liveMidi_ > 0) {
-        const float hz = namer_.midiToFrequency(liveMidi_);
-        const int nearest = static_cast<int>(std::lround(liveMidi_));
-        const float cents = (liveMidi_ - static_cast<float>(nearest)) * 100.0f;
-        g.drawText(juce::String(hz, 1) + " Hz   " + juce::String(namer_.name(nearest)) + " " + (cents >= 0 ? "+" : "") +
-                       juce::String(cents, 0) + "c",
-                   info.removeFromTop(info.getHeight() / 2), juce::Justification::bottomLeft);
-    } else {
-        g.drawText("no pitch", info.removeFromTop(info.getHeight() / 2), juce::Justification::bottomLeft);
-    }
-    g.setColour(kText.withAlpha(0.6f));
-    g.setFont(juce::FontOptions(13.0f));
-    const double sr = proc_.engine().sampleRate();
-    g.drawText("latency " + juce::String(proc_.engine().latencySamples() / sr * 1000.0, 1) + " ms (host-compensated)", info,
-               juce::Justification::topLeft);
+    g.setFont(juce::FontOptions(20.0f, juce::Font::bold));
+    g.drawText("Voice2Midi", getLocalBounds().removeFromTop(44).reduced(14, 0), juce::Justification::centredLeft);
 
-    // Level meter.
-    auto meter = top.reduced(8, 30);
-    g.setColour(kPanel);
-    g.fillRoundedRectangle(meter.toFloat(), 4.0f);
-    const float gate = proc_.params().getRawParameterValue("gate")->load();
-    const float frac = juce::jlimit(0.0f, 1.0f, (level_ + 80.0f) / 80.0f);
-    g.setColour(level_ > gate ? juce::Colour(0xff81c784) : juce::Colour(0xff616161));
-    g.fillRoundedRectangle(meter.withWidth(static_cast<int>(meter.getWidth() * frac)).toFloat(), 4.0f);
-    const int gx = meter.getX() + static_cast<int>(meter.getWidth() * juce::jlimit(0.0f, 1.0f, (gate + 80.0f) / 80.0f));
-    g.setColour(juce::Colours::white.withAlpha(0.7f));
-    g.drawVerticalLine(gx, static_cast<float>(meter.getY() - 4), static_cast<float>(meter.getBottom() + 4));
+    drawPanel(g, knobPanel_, "NOTE STRICTNESS");
+    auto ends = knobPanel_.reduced(12, 8);
+    auto hint = ends.removeFromBottom(14);
+    auto row = ends.removeFromBottom(18);
+    g.setFont(juce::FontOptions(13.0f));
+    g.setColour(kText.withAlpha(0.8f));
+    g.drawText("Expressive", row, juce::Justification::centredLeft);
+    g.drawText("Strict", row, juce::Justification::centredRight);
     g.setFont(juce::FontOptions(11.0f));
-    g.drawText("input " + juce::String(level_, 1) + " dB  | gate", meter.translated(0, -18).withHeight(14), juce::Justification::left);
+    g.setColour(glide_ ? kNote : kText.withAlpha(0.4f));
+    g.drawText(glide_ ? "No effect with Glide legato" : "How readily pitch movement starts a new note", hint,
+               juce::Justification::centred);
+
+    drawPanel(g, inputPanel_, "INPUT");
 }
 
 void Voice2MidiEditor::resized() {
     auto b = getLocalBounds();
-    b.removeFromTop(110);
-    trace_.setBounds(b.removeFromTop(static_cast<int>(b.getHeight() * 0.42f)).reduced(12, 4));
-    params_.setBounds(b.reduced(8));
+    presetBox_.setBounds(b.removeFromTop(44).reduced(12, 9).removeFromRight(220));
+    tabs_.setBounds(b.removeFromBottom(176).reduced(10, 6));
+
+    auto main = b.removeFromTop(236).reduced(10, 4);
+    const int side = (main.getWidth() - 16) * 32 / 100;
+    pitch_.setBounds(main.removeFromLeft(side));
+    inputPanel_ = main.removeFromRight(side);
+    knobPanel_ = main.reduced(8, 0);
+
+    auto knob = knobPanel_.reduced(12, 8);
+    knob.removeFromTop(16);
+    knob.removeFromBottom(32);  // end labels and hint, painted above
+    strictness_.setBounds(knob);
+
+    auto input = inputPanel_.reduced(12, 8);
+    input.removeFromTop(36);
+    meter_.setBounds(input.removeFromTop(64));
+    input.removeFromTop(24);
+    gate_.setBounds(input.removeFromTop(30));
+
+    trace_.setBounds(b.reduced(10, 4));
 }
