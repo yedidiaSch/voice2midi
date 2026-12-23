@@ -4,7 +4,7 @@
 
 #include "engine/voice_to_midi.hpp"
 
-class Voice2MidiProcessor : public juce::AudioProcessor, private juce::AsyncUpdater {
+class Voice2MidiProcessor : public juce::AudioProcessor, private juce::Timer {
 public:
     Voice2MidiProcessor();
     ~Voice2MidiProcessor() override;
@@ -40,7 +40,9 @@ private:
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
     tone::Settings structuralFromParams() const;
     tone::RuntimeSettings runtimeFromParams() const;
-    void handleAsyncUpdate() override;  // re-prepare after a latency-changing edit
+    // Message thread: re-prepares after a latency-changing edit. Polled, because
+    // posting a message from processBlock is not real-time safe.
+    void timerCallback() override;
     void reconfigure();
 
     juce::AudioProcessorValueTreeState apvts_;

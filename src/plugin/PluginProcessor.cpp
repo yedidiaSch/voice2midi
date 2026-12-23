@@ -23,9 +23,10 @@ Voice2MidiProcessor::Voice2MidiProcessor()
     // Standalone: the input is usually a mic next to speakers, so don't echo it.
     if (wrapperType == wrapperType_Standalone)
         if (auto* p = apvts_.getParameter("monitor")) p->setValueNotifyingHost(0.0f);
+    startTimerHz(20);
 }
 
-Voice2MidiProcessor::~Voice2MidiProcessor() { cancelPendingUpdate(); }
+Voice2MidiProcessor::~Voice2MidiProcessor() { stopTimer(); }
 
 juce::AudioProcessorValueTreeState::ParameterLayout Voice2MidiProcessor::createLayout() {
     using namespace juce;
@@ -119,8 +120,9 @@ void Voice2MidiProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) 
     reconfigure();
 }
 
-void Voice2MidiProcessor::handleAsyncUpdate() {
+void Voice2MidiProcessor::timerCallback() {
     if (sampleRate_ <= 0) return;
+    if (static_cast<int>(pf(apvts_, "preset")) == lastPreset_ && std::abs(pf(apvts_, "lookahead") - lastLookahead_) <= 0.5f) return;
     suspendProcessing(true);  // waits for the audio callback to finish
     reconfigure();
     suspendProcessing(false);
@@ -137,10 +139,6 @@ void Voice2MidiProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     juce::ScopedNoDenormals noDenormals;
     midi.clear();
 
-    // Latency-changing edits are applied off the audio thread.
-    if (static_cast<int>(pf(apvts_, "preset")) != lastPreset_ || std::abs(pf(apvts_, "lookahead") - lastLookahead_) > 0.5f) {
-        triggerAsyncUpdate();
-    }
     const auto rt = runtimeFromParams();
     if (!(rt == lastRt_)) {
         lastRt_ = rt;

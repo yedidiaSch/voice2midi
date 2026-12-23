@@ -5,19 +5,7 @@
 #include <vector>
 
 #include "PluginProcessor.h"
-#include "core/note.hpp"
-
-// Scrolling pitch trace: raw pitch line + output note bars (last ~6 s).
-class PitchTrace : public juce::Component {
-public:
-    void push(const tone::TracePoint& p);
-    void paint(juce::Graphics& g) override;
-
-private:
-    std::vector<tone::TracePoint> hist_ = std::vector<tone::TracePoint>(2250);  // 6 s at 375 frames/s
-    std::size_t head_ = 0;
-    float centre_ = 64.0f;
-};
+#include "ui/plugin_widgets.hpp"
 
 class Voice2MidiEditor : public juce::AudioProcessorEditor, private juce::Timer {
 public:
@@ -28,12 +16,24 @@ public:
 
 private:
     void timerCallback() override;
+    float value(const char* id) const;
 
     Voice2MidiProcessor& proc_;
-    tone::NoteNamer namer_;
-    PitchTrace trace_;
-    juce::GenericAudioProcessorEditor params_;
+    juce::LookAndFeel_V4 look_;  // declared before the widgets that use it
+
+    juce::ComboBox presetBox_;
+
+    v2m_ui::PitchDisplay pitch_;
+    juce::Slider strictness_{juce::Slider::RotaryHorizontalVerticalDrag, juce::Slider::TextBoxBelow};
+    juce::AudioProcessorValueTreeState::SliderAttachment strictnessLink_;
+    v2m_ui::LevelMeter meter_;
+    v2m_ui::ParamRow gate_;
+    v2m_ui::PitchTrace trace_;
+
+    v2m_ui::SettingsPage dynamicsPage_, notesPage_, midiPage_, setupPage_;
+    juce::TabbedComponent tabs_{juce::TabbedButtonBar::TabsAtTop};
+
+    juce::Rectangle<int> knobPanel_, inputPanel_;
+    bool glide_ = false;
     std::vector<tone::TracePoint> scratch_ = std::vector<tone::TracePoint>(4096);
-    int note_ = -1;
-    float liveMidi_ = 0, level_ = -120;
 };
