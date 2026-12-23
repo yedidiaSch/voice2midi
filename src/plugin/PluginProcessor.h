@@ -50,6 +50,7 @@ private:
     tone::RuntimeSettings lastRt_;
     int lastPreset_ = -1;
     float lastLookahead_ = -1;
+    bool lastLive_ = false;
     double sampleRate_ = 0;
     int maxBlock_ = 0;
 

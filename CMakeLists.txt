@@ -139,6 +139,20 @@ if(V2M_BUILD_PLUGIN AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/JUCE/CMak
   target_link_libraries(Voice2Midi
     PRIVATE v2m_core juce::juce_audio_utils juce::juce_audio_processors
     PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_lto_flags juce::juce_recommended_warning_flags)
+
+  # Renders the editor to PNG files and checks the processor, without a display or audio device.
+  juce_add_console_app(editor_snapshot)
+  target_sources(editor_snapshot PRIVATE
+    tools/editor_snapshot.cpp
+    src/plugin/PluginProcessor.cpp
+    src/plugin/PluginEditor.cpp)
+  target_compile_definitions(editor_snapshot PRIVATE
+    JUCE_WEB_BROWSER=0
+    JUCE_USE_CURL=0
+    JUCE_MODAL_LOOPS_PERMITTED=1) # to run the editor's timers for a moment
+  target_link_libraries(editor_snapshot
+    PRIVATE v2m_core juce::juce_audio_utils juce::juce_audio_processors
+    PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
 elseif(V2M_BUILD_PLUGIN)
   message(WARNING "third_party/JUCE not found: plugin disabled. Clone JUCE 8 there to enable.")
 endif()

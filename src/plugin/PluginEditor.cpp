@@ -16,6 +16,9 @@ Voice2MidiEditor::Voice2MidiEditor(Voice2MidiProcessor& p)
     look_.setColour(juce::Slider::rotarySliderFillColourId, kNote);
     look_.setColour(juce::Slider::thumbColourId, kAccent);
     look_.setColour(juce::Slider::trackColourId, kAccent.withAlpha(0.6f));
+    // The selected tab is told apart by its text colour; the default shading is faint.
+    look_.setColour(juce::TabbedButtonBar::frontTextColourId, kAccent);
+    look_.setColour(juce::TabbedButtonBar::tabTextColourId, kText.withAlpha(0.75f));
     setLookAndFeel(&look_);
 
     for (int i = 0; i < kNumFactoryPresets; ++i) presetBox_.addItem(kFactoryPresets[i].name, i + 1);
@@ -23,6 +26,30 @@ Voice2MidiEditor::Voice2MidiEditor(Voice2MidiProcessor& p)
     presetBox_.setTitle("Factory preset");
     presetBox_.onChange = [this] { applyFactoryPreset(proc_.params(), presetBox_.getSelectedId() - 1); };
     presetBox_.setSelectedId(matchingFactoryPreset(p.params()) + 1, juce::dontSendNotification);
+
+    for (auto* b : {&studioButton_, &liveButton_}) {
+        b->setRadioGroupId(1);
+        b->setClickingTogglesState(true);
+        b->setColour(juce::TextButton::buttonColourId, kPanel);
+        b->setColour(juce::TextButton::buttonOnColourId, kAccent);
+        b->setColour(juce::TextButton::textColourOffId, kText);
+        b->setColour(juce::TextButton::textColourOnId, kBg);
+        addAndMakeVisible(*b);
+    }
+    studioButton_.setConnectedEdges(juce::Button::ConnectedOnRight);
+    liveButton_.setConnectedEdges(juce::Button::ConnectedOnLeft);
+    studioButton_.setTooltip("Looks ahead for the best note decisions; adds latency");
+    liveButton_.setTooltip("Lowest latency for playing live");
+    modeLink_ = std::make_unique<juce::ParameterAttachment>(*p.params().getParameter("live"),
+                                                            [this](float v) { showMode(v > 0.5f); });
+    // onClick fires for both buttons of the pair; only the one now on writes.
+    studioButton_.onClick = [this] {
+        if (studioButton_.getToggleState()) modeLink_->setValueAsCompleteGesture(0.0f);
+    };
+    liveButton_.onClick = [this] {
+        if (liveButton_.getToggleState()) modeLink_->setValueAsCompleteGesture(1.0f);
+    };
+    modeLink_->sendInitialUpdate();
 
     strictness_.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 70, 22);
     strictness_.setTitle("Note Strictness");
@@ -54,6 +81,13 @@ Voice2MidiEditor::Voice2MidiEditor(Voice2MidiProcessor& p)
 Voice2MidiEditor::~Voice2MidiEditor() {
     stopTimer();
     setLookAndFeel(nullptr);
+}
+
+void Voice2MidiEditor::showMode(bool live) {
+    live_ = live;
+    (live ? liveButton_ : studioButton_).setToggleState(true, juce::dontSendNotification);
+    setupPage_.setRowEnabled("lookahead", !live);
+    repaint(0, 0, getWidth(), 44);
 }
 
 float Voice2MidiEditor::value(const char* id) const { return proc_.params().getRawParameterValue(id)->load(); }
@@ -91,6 +125,11 @@ void Voice2MidiEditor::paint(juce::Graphics& g) {
     g.setFont(juce::FontOptions(20.0f, juce::Font::bold));
     g.drawText("Voice2Midi", getLocalBounds().removeFromTop(44).reduced(14, 0), juce::Justification::centredLeft);
 
+    g.setFont(juce::FontOptions(13.0f));
+    g.setColour(kText.withAlpha(0.7f));
+    g.drawText(live_ ? "Low latency for playing" : "Looks ahead: best notes",
+               juce::Rectangle<int>(140, 0, studioButton_.getX() - 150, 44), juce::Justification::centredRight);
+
     drawPanel(g, knobPanel_, "NOTE STRICTNESS");
     auto ends = knobPanel_.reduced(12, 8);
     auto hint = ends.removeFromBottom(14);
@@ -99,8 +138,8 @@ void Voice2MidiEditor::paint(juce::Graphics& g) {
     g.setColour(kText.withAlpha(0.8f));
     g.drawText("Expressive", row, juce::Justification::centredLeft);
     g.drawText("Strict", row, juce::Justification::centredRight);
-    g.setFont(juce::FontOptions(11.0f));
-    g.setColour(glide_ ? kNote : kText.withAlpha(0.4f));
+    g.setFont(juce::FontOptions(12.0f));
+    g.setColour(glide_ ? kNote : kText.withAlpha(0.65f));
     g.drawText(glide_ ? "No effect with Glide legato" : "How readily pitch movement starts a new note", hint,
                juce::Justification::centred);
 
@@ -109,7 +148,11 @@ void Voice2MidiEditor::paint(juce::Graphics& g) {
 
 void Voice2MidiEditor::resized() {
     auto b = getLocalBounds();
-    presetBox_.setBounds(b.removeFromTop(44).reduced(12, 9).removeFromRight(220));
+    auto header = b.removeFromTop(44).reduced(12, 9);
+    presetBox_.setBounds(header.removeFromRight(220));
+    header.removeFromRight(16);
+    liveButton_.setBounds(header.removeFromRight(76));
+    studioButton_.setBounds(header.removeFromRight(76));
     tabs_.setBounds(b.removeFromBottom(176).reduced(10, 6));
 
     auto main = b.removeFromTop(236).reduced(10, 4);

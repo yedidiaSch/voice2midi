@@ -19,7 +19,7 @@ inline const juce::Colour kBg{0xff15171c}, kPanel{0xff1e2128}, kAccent{0xff4fc3f
 inline void drawPanel(juce::Graphics& g, juce::Rectangle<int> r, const juce::String& title) {
     g.setColour(kPanel);
     g.fillRoundedRectangle(r.toFloat(), 8.0f);
-    g.setColour(kText.withAlpha(0.5f));
+    g.setColour(kText.withAlpha(0.65f));
     g.setFont(juce::FontOptions(12.0f, juce::Font::bold));
     g.drawText(title, r.reduced(12, 8).removeFromTop(14), juce::Justification::centredLeft);
 }
@@ -50,7 +50,8 @@ public:
         const float cents = voiced ? (liveMidi_ - static_cast<float>(nearest)) * 100.0f : 0.0f;
         g.setColour(kText.withAlpha(voiced ? 1.0f : 0.4f));
         g.setFont(juce::FontOptions(15.0f));
-        g.drawText(voiced ? "sung " + juce::String(namer_.name(nearest)) + " " + (cents >= 0 ? "+" : "") + juce::String(cents, 0) +
+        const int whole = juce::roundToInt(cents);  // String(float, 0) keeps every decimal
+        g.drawText(voiced ? "sung " + juce::String(namer_.name(nearest)) + " " + (whole >= 0 ? "+" : "") + juce::String(whole) +
                                 " c   " + juce::String(namer_.midiToFrequency(liveMidi_), 1) + " Hz"
                           : juce::String("no pitch"),
                    b.removeFromTop(22), juce::Justification::centred);
@@ -66,8 +67,8 @@ public:
             g.fillEllipse(x - 5.0f, scale.getCentreY() - 5.0f, 10.0f, 10.0f);
         }
 
-        g.setColour(kText.withAlpha(0.4f));
-        g.setFont(juce::FontOptions(11.0f));
+        g.setColour(kText.withAlpha(0.65f));
+        g.setFont(juce::FontOptions(12.0f));
         g.drawText(footer_, b, juce::Justification::centredBottom);
     }
 
@@ -157,7 +158,7 @@ public:
             g.setColour(juce::Colours::white.withAlpha(m % 12 == 0 ? 0.18f : 0.05f));
             g.drawHorizontalLine(static_cast<int>(y), b.getX(), b.getRight());
             if (m % 12 == 0) {
-                g.setColour(juce::Colours::white.withAlpha(0.4f));
+                g.setColour(juce::Colours::white.withAlpha(0.65f));
                 g.drawText("C" + juce::String(m / 12 - 1), static_cast<int>(b.getX()) + 4, static_cast<int>(y) - 13, 30, 12,
                            juce::Justification::left);
             }
@@ -249,7 +250,19 @@ private:
 class SettingsPage : public juce::Component {
 public:
     SettingsPage(juce::AudioProcessorValueTreeState& state, std::initializer_list<const char*> ids) {
-        for (const char* id : ids) addAndMakeVisible(rows_.add(new ParamRow(state, id)));
+        for (const char* id : ids) {
+            addAndMakeVisible(rows_.add(new ParamRow(state, id)));
+            rows_.getLast()->setComponentID(id);
+        }
+    }
+
+    // Greys out a setting that has no effect at the moment.
+    void setRowEnabled(const juce::String& id, bool enabled) {
+        for (auto* row : rows_)
+            if (row->getComponentID() == id) {
+                row->setEnabled(enabled);
+                row->setAlpha(enabled ? 1.0f : 0.35f);
+            }
     }
 
     void resized() override {
