@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call: # release.yml builds, tests and packages through this file
 
 permissions:
   contents: read
@@ -99,7 +100,8 @@ jobs:
       - name: pluginval VST3
         shell: bash
         run: |
-          plugin="$PWD/build/Voice2Midi_artefacts/Release/VST3/Voice2Midi.vst3"
+          . build/product.env
+          plugin="$(echo "$PWD"/build/*_artefacts/Release/VST3)/$PRODUCT_NAME.vst3"
           run=()
           case "$RUNNER_OS" in
             Linux)   bin=pluginval-bin/pluginval; run=(xvfb-run -a) ;;
@@ -115,10 +117,12 @@ jobs:
         run: |
           dest="$HOME/Library/Audio/Plug-Ins/Components"
           mkdir -p "$dest"
-          cp -R build/Voice2Midi_artefacts/Release/AU/Voice2Midi.component "$dest/"
+          . build/product.env
+          cp -R build/*_artefacts/Release/AU/"$PRODUCT_NAME.component" "$dest/"
           killall -9 AudioComponentRegistrar 2>/dev/null || true
           pluginval-bin/pluginval.app/Contents/MacOS/pluginval --strictness-level "$PLUGINVAL_STRICTNESS" \
-            --validate-in-process --output-dir pluginval-logs --validate "$dest/Voice2Midi.component"
+            --validate-in-process --output-dir pluginval-logs --validate "$dest/$PRODUCT_NAME.component"
+          rm -rf "$dest/$PRODUCT_NAME.component" # the package test installs its own copy
 
       - name: Upload pluginval logs
         if: failure()
@@ -128,40 +132,40 @@ jobs:
           path: pluginval-logs
           if-no-files-found: ignore
 
-      - name: Collect binaries
+      # A release tag must name the version in CMakeLists.txt (v1.2.3 or v1.2.3-rc1).
+      - name: Check the tag matches the version
+        if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
         run: |
-          mkdir dist
-          cp LICENSE dist/
-          for d in VST3 AU Standalone; do
-            if [ -d "build/Voice2Midi_artefacts/Release/$d" ]; then
-              cp -R "build/Voice2Midi_artefacts/Release/$d" dist/
-            fi
-          done
-          for t in wav2mid tone_detector v2m_live; do
-            for f in "build/$t" "build/Release/$t.exe"; do
-              if [ -f "$f" ]; then cp "$f" dist/; fi
-            done
-          done
-          # A tarball keeps executable bits and bundle layout, which artifact upload drops.
-          if [ "$RUNNER_OS" != Windows ]; then
-            tar -czf "voice2midi-$RUNNER_OS.tar.gz" -C dist .
+          . build/product.env
+          case "$GITHUB_REF_NAME" in
+            "v$VERSION" | "v$VERSION"-*) ;;
+            *) echo "tag $GITHUB_REF_NAME does not match version $VERSION in CMakeLists.txt" >&2; exit 1 ;;
+          esac
+
+      - name: Install Inno Setup if the runner has none
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          if [ ! -f "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" ]; then
+            choco install innosetup -y --no-progress
           fi
 
-      - name: Upload (Linux, macOS)
-        if: runner.os != 'Windows'
-        uses: actions/upload-artifact@v6
-        with:
-          name: voice2midi-${{ matrix.name }}
-          path: voice2midi-*.tar.gz
-          if-no-files-found: error
+      - name: Package (unsigned)
+        run: cmake -DCONFIG=Release -P build/package.cmake
 
-      - name: Upload (Windows)
-        if: runner.os == 'Windows'
+      - name: Install and uninstall the package
+        shell: bash
+        run: |
+          # Git on Windows may check the script out with CRLF line endings.
+          tr -d '\r' < packaging/test_package.sh > "$RUNNER_TEMP/test_package.sh"
+          bash "$RUNNER_TEMP/test_package.sh" build
+
+      - name: Upload package
         uses: actions/upload-artifact@v6
         with:
-          name: voice2midi-${{ matrix.name }}
-          path: dist
+          name: package-${{ matrix.name }}
+          path: build/packages/
           if-no-files-found: error
 
   # Compares pitch, dynamics and note accuracy on real singing between the PR and
