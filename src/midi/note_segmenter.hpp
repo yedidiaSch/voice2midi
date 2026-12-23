@@ -58,6 +58,7 @@ private:
     bool isPitchGlitch(std::int64_t t, float sm) const;
     void updateTuning();
     float attackPitch(std::int64_t t);
+    bool vibratoCentre(std::int64_t t, float& centre);
 
     double sr_ = 48000;
     int hop_ = 128, K_ = 30;
@@ -76,6 +77,12 @@ private:
     float tuneRe_ = 0, tuneIm_ = 0, tuneWeight_ = 0;
     int tuneFrames_ = 0;
     float offset_ = 0;  // applied offset, semitones, [-0.5, 0.5]
+
+    bool climbing_ = false;         // attackPitch: still scooping at the lookahead end
+    std::int64_t waitStart_ = -1;   // first frame a scooping note-on was held back
+    // Last detected vibrato, trusted until frame vibUntil_.
+    float vibCentre_ = 0, vibLo_ = 0, vibHi_ = 0;
+    std::int64_t vibUntil_ = -1;
 };
 
 }  // namespace tone

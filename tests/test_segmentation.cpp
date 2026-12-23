@@ -106,7 +106,84 @@ static void testScoop() {
     }
 }
 
+// Singers ease into vibrato: full depth after 400 ms.
+static double grow(double u) { return std::min(1.0, u / 0.4); }
+
+// A held note with vibrato around a centre 40 cents above F# is one note.
+static void testVibrato() {
+    for (double rate : {5.0, 5.5, 6.0, 7.0}) {
+        for (double depth : {0.8, 1.0}) {
+            for (double phase : {0.0, 0.25, 0.5, 0.75}) {
+                const Result a = sing(RuntimeSettings{}, 1, 3.0, [&](int, double u) {
+                    return 66.4f + static_cast<float>(grow(u) * depth * std::sin(2 * 3.14159265 * (rate * u + phase)));
+                });
+                if (a.notes.size() != 1) {
+                    std::printf("  vibrato %.1f Hz +-%.1f phase %.2f:", rate, depth, phase);
+                    for (int n : a.notes) std::printf(" %d", n);
+                    std::printf("\n");
+                }
+                // Known limit: at +-1 st the first upswing can name the attack a
+                // semitone high, before there is enough wave to recognise.
+                CHECK(!a.notes.empty() && a.notes.size() <= (depth > 0.9 ? 2u : 1u));
+                CHECK(!a.notes.empty() && (a.notes.back() == 66 || a.notes.size() == 1));
+            }
+        }
+    }
+}
+
+// The note-on carries the sung offset even if the attack frames are unpitched.
+static void testBendAtNoteOn() {
+    NoteSegmenter seg;
+    seg.prepare(kSr, kHop, 80.0f);
+    ExprEvent out[NoteSegmenter::kMaxEventsPerFrame];
+    float bend = -9.0f;
+    for (int f = 0; f < 200; ++f) {
+        FeatureFrame fr{};
+        fr.time = f * kHop;
+        fr.levelDb = f >= 20 ? -15.0f : -90.0f;
+        fr.voiced = f >= 28;  // pitch appears 21 ms after the level
+        fr.f0 = fr.voiced ? 440.0f * std::exp2((60.4f - 69.0f) / 12.0f) : 0.0f;
+        const int n = seg.push(fr, out);
+        for (int k = 0; k < n; ++k)
+            if (out[k].type == ExprEvent::Type::NoteOn) bend = out[k].bend;
+    }
+    std::printf("  bend at note-on: %.2f\n", bend);
+    CHECK(std::fabs(bend - 0.4f) < 0.05f);
+}
+
+// Steps still open notes, plain or with vibrato on both sides.
+static void testStepsThroughVibrato() {
+    for (double depth : {0.0, 0.5, 0.8}) {
+        for (float step : {-2.0f, -1.0f, 1.0f, 2.0f}) {
+            const Result a = sing(RuntimeSettings{}, 1, 2.4, [&](int, double u) {
+                return 66.0f + (u < 1.2 ? 0.0f : step) + static_cast<float>(grow(u) * depth * std::sin(2 * 3.14159265 * 5.5 * u));
+            });
+            std::printf("  step %+.0f, vibrato +-%.1f:", step, depth);
+            for (int n : a.notes) std::printf(" %d", n);
+            std::printf("\n");
+            CHECK(a.notes.size() == 2 && a.notes.back() == 66 + static_cast<int>(step));
+        }
+    }
+}
+
+// The 150 ms scoop is one note too.
+static void testSlowScoop() {
+    for (float depth : {1.0f, 2.0f, 3.0f}) {
+        const Result a = sing(RuntimeSettings{}, 1, 1.0, [&](int, double u) {
+            return 62.0f - depth * static_cast<float>(std::max(0.0, 1.0 - u / 0.15));
+        });
+        std::printf("  scoop %.0f st over 150 ms:", depth);
+        for (int n : a.notes) std::printf(" %d", n);
+        std::printf("\n");
+        CHECK(a.notes.size() == 1 && a.notes[0] == 62);
+    }
+}
+
 int main() {
+    testVibrato();
+    testStepsThroughVibrato();
+    testSlowScoop();
+    testBendAtNoteOn();
     testSharpSinger();
     testInTuneSingerUnaffected();
     testScoop();
