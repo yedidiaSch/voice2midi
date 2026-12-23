@@ -1,6 +1,8 @@
 #include "engine/voice_to_midi.hpp"
 
 #include <algorithm>
+#include <array>
+#include <bitset>
 #include <cmath>
 #include <iterator>
 
@@ -38,9 +40,19 @@ void Voice2Midi::reset() {
         liveSegmenter_.reset();
     }
     // Notes still sounding (prepare() or reset() mid-note) get their note-off at
-    // the start of the next block.
-    queue_.clear();
+    // the start of the next block. Other pending events are dropped, but pending
+    // note-offs are kept: the mapper has already forgotten those notes, so
+    // dropping them (e.g. on a second reset()) would leave the notes stuck.
+    std::array<std::bitset<128>, 16> pending{};
+    for (; !queue_.empty(); queue_.pop()) {
+        const MidiEvent& e = queue_.front();
+        if ((e.bytes[0] & 0xF0) == 0x80) pending[e.bytes[0] & 0x0F].set(e.bytes[1] & 0x7F);
+    }
     mapper_.allNotesOff(0, queue_);
+    for (int ch = 0; ch < 16; ++ch)
+        for (int note = 0; note < 128; ++note)
+            if (pending[static_cast<std::size_t>(ch)].test(static_cast<std::size_t>(note)))
+                queue_.push({0, {static_cast<std::uint8_t>(0x80 | ch), static_cast<std::uint8_t>(note), 0}, 3});
     mapper_.reset();
     inputPos_ = 0;
     needSetup_ = true;

@@ -42,6 +42,7 @@ private:
     float maxLevel(int len) const;
     float minLevel(int len) const;
     float mapRange(float db, float lo, float hi) const;
+    int framesToOpen(const FeatureFrame& f) const;   // stable estimates needed for a note-on
     void noteOn(int note, float velDb, float pitch, ExprEvent* out, int& n);
     void noteOff(int note, ExprEvent* out, int& n);
 
@@ -55,7 +56,7 @@ private:
     bool inNote_ = false;
     int note_ = 0;             // concert MIDI note
     int ref_ = 0;              // semitone the singer settled on (differs from note_ after a scoop)
-    std::int64_t noteStart_ = 0, reopenAt_ = 0;
+    std::int64_t noteStart_ = 0, reopenAt_ = 0, lastOffAt_ = -kRing;
     int stable_ = 0, inactive_ = 0, jump_ = 0;
     float prevRaw_ = 0, lastBend_ = 0;
     float pressEma_ = 0, timbreEma_ = 0;
