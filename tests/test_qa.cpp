@@ -456,7 +456,7 @@ static void testVibratoAndScoop() {
             std::printf("  %s vibrato +-%.0f cents: %zu notes\n", live ? "live" : "studio", depth * 100, noteOns(ev).size());
             CHECK(hanging(ev) == 0);
             if (depth < 0.6) CHECK(noteOns(ev) == std::vector<int>{62});
-            else PROBE(noteOns(ev).size() == 1, "+-80 cent vibrato at default strictness splits into several notes");
+            else CHECK(noteOns(ev).size() == 1);
         }
         for (double from : {1.0, 2.0, 3.0}) {
             std::vector<float> x;
@@ -612,7 +612,9 @@ static void testVibratoMatrix() {
                             ++by[{static_cast<int>(std::lround(depth * 100)), static_cast<int>(std::lround(centre * 100))}];
                         }
                         // Up to +-50 cents around an in-tune centre must be one note.
-                        if (depth < 0.6 && centre == std::floor(centre)) CHECK(noteOns(ev).size() == 1);
+                        // Wider too around 62 and 74, and everywhere in tune in Live.
+                        if (centre == std::floor(centre) && (depth < 0.6 || live || centre != 45.0))
+                            CHECK(noteOns(ev).size() == 1);
                     }
         std::printf("  %s vibrato matrix: %d of %d cases are not exactly one note;", live ? "LIVE" : "STUDIO", split, total);
         for (const auto& [k, c] : by) std::printf(" +-%d@%.2f:%d/9", k.first, k.second / 100.0, c);
@@ -707,6 +709,173 @@ static void testReleaseAndNoise() {
     }
 }
 
+static std::vector<float> steady(double sr, double seconds, auto pitch) {
+    std::vector<float> x;
+    rest(x, sr, 0.1);
+    voice(x, sr, seconds, pitch, [](double) { return 0.3; });
+    rest(x, sr, 0.4);
+    return x;
+}
+
+// Holding vibrato as one note must not hide what was sung: after a wide vibrato a
+// small step still gets its own name, and note + bend follows the voice.
+static void testVibratoHidesNothing() {
+    for (bool live : {false, true}) {
+        const char* name = live ? "live" : "studio";
+        for (double step : {-2.0, -1.0, 1.0, 2.0}) {
+            const auto x = steady(48000, 3.0, [&](double t) {
+                return t < 1.5 ? 60 + 0.8 * std::sin(2 * std::numbers::pi * 5.5 * t) : 60 + step;
+            });
+            const auto ev = run(x, 48000, mode(live), 512);
+            char what[96];
+            std::snprintf(what, sizeof what, "%s +-80 vibrato then steady %+.0f st", name, step);
+            printNotes(what, ev);
+            const auto ons = noteOns(ev);
+            CHECK(hanging(ev) == 0 && !ons.empty());
+            PROBE(!ons.empty() && ons.back() == 60 + static_cast<int>(step), what);
+        }
+        for (double depth : {0.5, 0.8}) {
+            auto pitch = [&](double t) { return 62 + depth * std::sin(2 * std::numbers::pi * 5.5 * t); };
+            Settings st = mode(live);
+            st.rt.mode = OutputMode::Mono;
+            const auto ev = run(steady(48000, 3.0, pitch), 48000, st, 512);
+            const double delay = [&] { Voice2Midi v; v.prepare(48000, st); return v.latencySamples() / 48000.0; }();
+            // Live has 0 reported latency: find the analysis lag that fits best.
+            double best = 1e9;
+            for (double lag = 0.0; lag <= 0.04; lag += 0.002) {
+                double sum = 0;
+                int n = 0;
+                for (double t = 0.5; t < 2.5; t += 0.005, ++n) {
+                    const double e = heardAt(ev, static_cast<std::int64_t>((0.1 + t + delay + lag) * 48000)) - pitch(t);
+                    sum += e * e;
+                }
+                best = std::min(best, std::sqrt(sum / n));
+            }
+            std::printf("  %s +-%.0f cents: note+bend rms error %.0f cents\n", name, depth * 100, best * 100);
+            CHECK(best < 0.25);
+        }
+    }
+}
+
+// Vibrato around an in-tune pitch must be named after that pitch, not after the
+// side of the wave the attack happened to land on (synths without bend play the name).
+static void testVibratoNames() {
+    for (bool live : {false, true}) {
+        int wrong = 0, total = 0;
+        std::map<int, int> byDepth;
+        for (double centre : {48.0, 60.0, 62.0, 69.0})
+            for (double depth : {0.3, 0.5, 0.6, 0.7, 0.8})
+                for (double rate : {4.5, 5.5, 7.0})
+                    for (double dir : {1.0, -1.0}) {
+                        const auto ev = run(steady(48000, 2.0, [&](double t) {
+                            return centre + dir * depth * std::sin(2 * std::numbers::pi * rate * t);
+                        }), 48000, mode(live), 512);
+                        const auto ons = noteOns(ev);
+                        ++total;
+                        if (ons.empty() || ons.front() != static_cast<int>(centre)) {
+                            ++wrong;
+                            ++byDepth[static_cast<int>(std::lround(depth * 100))];
+                            if (depth < 0.55) std::printf("    wrong at +-%.0f: centre %.0f rate %.1f dir %+.0f\n", depth * 100, centre, rate, dir);
+                        }
+                    }
+        std::printf("  %s vibrato names: %d of %d wrong;", live ? "live" : "studio", wrong, total);
+        for (auto [d, c] : byDepth) std::printf(" +-%d:%d/24", d, c);
+        std::printf("\n");
+        CHECK(byDepth[30] == 0 && byDepth[50] == 0);
+        if (live) CHECK(wrong == 0);
+        else PROBE(wrong == 0, "Studio: vibrato of +-60 cents or more around an in-tune pitch is named a semitone off");
+    }
+}
+
+// A quiet note sung right after a loud one must not be taken for its tail, and
+// velocity must follow loudness on slow (sung) attacks too.
+static void testSoftAfterLoudAndSlowAttacks() {
+    for (bool live : {false, true}) {
+        const char* name = live ? "live" : "studio";
+        for (double gap : {0.05, 0.15, 0.3}) {
+            for (double soft : {0.08, 0.03}) {
+                std::vector<float> x;
+                rest(x, 48000, 0.1);
+                tone_(x, 48000, 0.5, 60, 0.5);
+                rest(x, 48000, gap);
+                const double start = static_cast<double>(x.size()) / 48000;
+                voice(x, 48000, 0.6, [](double) { return 64.0; }, [&](double t) { return soft * std::min(1.0, t / 0.08); });
+                rest(x, 48000, 0.4);
+                const Settings st = mode(live);
+                const auto ev = run(x, 48000, st, 64);
+                double onMs = -1;
+                Voice2Midi v;
+                v.prepare(48000, st);
+                for (const auto& e : ev)
+                    if ((e.bytes[0] & 0xF0) == 0x90 && e.bytes[2] && e.bytes[1] == 64 && onMs < 0)
+                        onMs = (static_cast<double>(e.time - v.latencySamples()) / 48000 - start) * 1000;
+                std::printf("  %s soft %.2f after loud, gap %.0f ms: note-on %.0f ms after start\n", name, soft, gap * 1000, onMs);
+                CHECK(noteOns(ev) == (std::vector<int>{60, 64}) && hanging(ev) == 0);
+            }
+        }
+        for (double attack : {0.04, 0.15, 0.3}) {
+            std::printf("  %s attack %3.0f ms, velocity at amp 0.03/0.12/0.5:", name, attack * 1000);
+            std::vector<int> all;
+            for (double a : {0.03, 0.12, 0.5}) {
+                std::vector<float> x;
+                rest(x, 48000, 0.1);
+                voice(x, 48000, 0.8, [](double) { return 60.0; }, [&](double t) { return a * std::min(1.0, t / attack); });
+                rest(x, 48000, 0.4);
+                const auto vel = velocities(run(x, 48000, mode(live), 512));
+                all.push_back(vel.empty() ? 0 : vel.front());
+                std::printf(" %d", all.back());
+            }
+            std::printf("\n");
+            CHECK(all[0] > 0 && all[0] <= all[1] && all[1] <= all[2]);
+            PROBE(all[2] - all[0] > 40, "velocity range collapses on slow attacks");
+        }
+    }
+}
+
+// Breath-like noise bursts and unpitched consonants must not make notes.
+static void testBreath() {
+    std::mt19937 rng(17);
+    std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+    for (bool live : {false, true}) {
+        for (double coeff : {1.0, 0.3, 0.1, 0.03}) {  // white .. strongly low-passed
+            std::vector<float> x;
+            double lp = 0;
+            for (int i = 0; i < 48000 * 6; ++i) {
+                lp += coeff * (u(rng) - lp);
+                const double t = std::fmod(i / 48000.0, 0.5);
+                const double env = t < 0.25 ? std::sin(std::numbers::pi * t / 0.25) : 0.0;
+                x.push_back(static_cast<float>(env * lp * 0.3 / std::sqrt(coeff)));
+            }
+            const auto ev = run(x, 48000, mode(live), 512);
+            std::printf("  %s breath low-pass %.2f: %zu notes in 12 bursts\n", live ? "live" : "studio", coeff, noteOns(ev).size());
+            CHECK(hanging(ev) == 0);
+            if (coeff > 0.5) CHECK(noteOns(ev).empty());
+        }
+    }
+}
+
+// reset() at any block boundary: nothing stays on and no orphan note-off.
+static void testResetAnywhere() {
+    const auto x = phrase(48000);
+    for (bool live : {false, true}) {
+        int stuck = 0, orphan = 0;
+        for (std::size_t cut = 512; cut < x.size(); cut += 512) {
+            Voice2Midi v;
+            v.prepare(48000, mode(live));
+            Sink s;
+            feed(v, {x.begin(), x.begin() + static_cast<std::ptrdiff_t>(cut)}, s, 512);
+            v.reset();
+            feed(v, std::vector<float>(48000, 0.0f), s, 512);
+            const int h = hanging(s.ev);
+            stuck += h > 0;
+            orphan += h < 0;
+        }
+        std::printf("  %s reset at every block: %d stuck, %d orphan note-offs\n", live ? "live" : "studio", stuck, orphan);
+        CHECK(stuck == 0);
+        CHECK(orphan == 0);
+    }
+}
+
 int main() {
     testVibratoMatrix();
     testStepsWithVibrato();
@@ -729,6 +898,10 @@ int main() {
     testAutoTune();
     testFftYin();
     testLiveChurn();
-    std::printf("%d/%d checks passed, %d known defects\n", gChecks - gFailures, gChecks, gDefects);
+    testVibratoHidesNothing();
+    testSoftAfterLoudAndSlowAttacks();
+    testBreath();
+    testResetAnywhere();
+    testVibratoNames();    std::printf("%d/%d checks passed, %d known defects\n", gChecks - gFailures, gChecks, gDefects);
     return gFailures == 0 ? 0 : 1;
 }
