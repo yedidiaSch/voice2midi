@@ -318,6 +318,7 @@ void usage() {
         "            --bend N          mono pitch-bend range in semitones (default 1 = synthUI)\n"
         "            --dyn-cc N        loudness -> CC N (default 7 = synthUI filter cutoff), 0 = off\n"
         "            --transpose N  --gate DB  --sens 0..1  --strict 0..1  --a4 HZ\n"
+        "            --auto-tune 0|1     follow your own tuning when naming notes (default 0)\n"
         "            --lookahead MS    decision lookahead (default 40; lower = less delay)\n"
         "  timing    --wait-listener   don't start until a synth is connected to our port\n"
         "            --start-delay S   extra seconds to wait after the listener connects\n"
@@ -368,6 +369,7 @@ int main(int argc, char** argv) {
         else if (a == "--sens") s.rt.onsetSensitivity = std::stof(next());
         else if (a == "--strict") s.rt.strictness = std::stof(next());
         else if (a == "--a4") s.rt.a4Hz = std::stof(next());
+        else if (a == "--auto-tune") s.rt.autoTune = next() == "1";
         else if (a == "--lookahead") s.lookaheadMs = std::stof(next());
         else if (a == "--seconds") seconds = std::stod(next());
         else if (a == "--record-dir") recordDir = next();

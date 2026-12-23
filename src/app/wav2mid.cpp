@@ -34,6 +34,7 @@ void usage() {
         "  --legato retrigger|glide\n"
         "  --gate DB  --sens 0..1  --min-note MS  --gap MS  --transpose N  --a4 HZ\n"
         "  --strict 0..1     note strictness: 0 loose (one note, bend) .. 1 strict\n"
+        "  --auto-tune 0|1   follow the singer's tuning when naming notes (default 0)\n"
         "  --lookahead MS    segmenter lookahead (changes latency, default 80)\n"
         "  --min-hz HZ  --max-hz HZ   pitch range (after --preset)\n"
         "  --csv FILE        dump per-frame features\n"
@@ -67,6 +68,7 @@ int main(int argc, char** argv) {
         else if (a == "--a4") s.rt.a4Hz = std::stof(next());
         else if (a == "--gap") s.rt.gapMs = std::stof(next());
         else if (a == "--strict") s.rt.strictness = std::stof(next());
+        else if (a == "--auto-tune") s.rt.autoTune = next() == "1";
         else if (a == "--lookahead") s.lookaheadMs = std::stof(next());
         else if (a == "--min-hz") s.minHz = std::stof(next());
         else if (a == "--max-hz") s.maxHz = std::stof(next());
