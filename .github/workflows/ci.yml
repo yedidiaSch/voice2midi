@@ -63,6 +63,17 @@ jobs:
           read -ra extra <<< "$CMAKE_ARGS"
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DV2M_COPY_PLUGIN=OFF "${extra[@]}"
 
+      # A release tag must name the version in CMakeLists.txt (v1.2.3 or v1.2.3-rc1).
+      - name: Check the tag matches the version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          . build/product.env
+          case "$GITHUB_REF_NAME" in
+            "v$VERSION" | "v$VERSION"-*) ;;
+            *) echo "tag $GITHUB_REF_NAME does not match version $VERSION in CMakeLists.txt" >&2; exit 1 ;;
+          esac
+
       - name: Build
         run: cmake --build build --config Release --parallel 4
 
@@ -131,17 +142,6 @@ jobs:
           name: pluginval-logs-${{ matrix.name }}
           path: pluginval-logs
           if-no-files-found: ignore
-
-      # A release tag must name the version in CMakeLists.txt (v1.2.3 or v1.2.3-rc1).
-      - name: Check the tag matches the version
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: bash
-        run: |
-          . build/product.env
-          case "$GITHUB_REF_NAME" in
-            "v$VERSION" | "v$VERSION"-*) ;;
-            *) echo "tag $GITHUB_REF_NAME does not match version $VERSION in CMakeLists.txt" >&2; exit 1 ;;
-          esac
 
       - name: Install Inno Setup if the runner has none
         if: runner.os == 'Windows'
