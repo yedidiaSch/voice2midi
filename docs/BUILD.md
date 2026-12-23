@@ -36,9 +36,10 @@ Runs on pushes to `main`, on pull requests and by hand.
 - **linux, windows, macos:** build, `ctest`, `pluginval` (strictness 5) on the
   VST3 and on macOS the AU, then upload the binaries. Linux also runs the Python
   tests.
-- **accuracy gate** (pull requests): scores base and PR on vocadito with
-  `tools/v2m_eval.py gate`. It skips with a warning while that command does not
-  exist.
+- **accuracy gate** (pull requests): builds `wav2mid` from the base and from the
+  PR, scores both on vocadito with the PR's `tools/v2m_eval.py`, and fails on a
+  loss of pitch fidelity, dynamics correlation or note accuracy beyond the limits
+  in `GATE_RULES`. See [EVALUATION.md](EVALUATION.md).
 
 The workflow has read-only permissions and uses no secrets. Binaries are **not
 signed or notarised**, so macOS Gatekeeper and Windows SmartScreen will warn.
