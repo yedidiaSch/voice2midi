@@ -12,7 +12,7 @@ constexpr float kHystLoose = 0.55f, kHystStrict = 0.15f;
 constexpr float kCenterPastMaxMs = 120.0f;
 constexpr float kDecisionMs = 60.0f;      // shortest median window for a legato step
 constexpr float kInNoteGateDrop = 6.0f;
-constexpr int kStableFrames = 2;         // consecutive agreeing estimates that open a note
+constexpr int kStableFrames = 2;      // consecutive agreeing estimates that open a note
 constexpr float kStableStep = 0.6f;       // semitones between neighbouring estimates
 constexpr float kVelocityMs = 10.0f;
 constexpr float kScoopMs = 120.0f;        // early on, pitch movement is bent, not retriggered
@@ -22,8 +22,7 @@ constexpr float kSettleSpan = 0.6f;
 constexpr float kMaxUnconfirmedJump = 4.0f;
 constexpr float kJumpConfirmMs = 40.0f;
 constexpr float kRiseWindowMs = 30.0f;
-constexpr float kReopenMs = 8.0f;
-}  // namespace
+constexpr float kReopenMs = 8.0f;}  // namespace
 
 void LiveSegmenter::prepare(double sampleRate, int hop, float) {
     sr_ = sampleRate;

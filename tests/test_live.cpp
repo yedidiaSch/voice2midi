@@ -218,7 +218,39 @@ static void testSilenceNoiseAndBlocks() {
     CHECK(same);
 }
 
+// Bad input must not mute the engine, and prepare() mid-note must release it.
+static void testEngineRecovery() {
+    const auto y = synth({{0.1, 60, -120}, {0.11, 60, -10}, {0.6, 60, -10}, {0.61, 60, -120}});
+    for (bool live : {false, true}) {
+        Settings s;
+        s.live = live;
+        Voice2Midi v;
+        v.prepare(kSr, s);
+        Sink sink;
+        auto feed = [&](const float* p, std::size_t len) {
+            for (std::size_t pos = 0; pos < len; pos += 512) {
+                v.process(p + pos, static_cast<int>(std::min<std::size_t>(512, len - pos)), sink);
+                sink.blockStart += 512;
+            }
+        };
+        std::vector<float> bad(4800, 0.0f);
+        bad[10] = std::nanf("");
+        bad[20] = HUGE_VALF;
+        bad[30] = 3e38f;
+        feed(bad.data(), bad.size());
+        feed(y.data(), 19200);  // stop while the note sounds
+        auto ns = notes(sink.ev);
+        CHECK(ns.size() == 1 && ns[0].note == 60 && ns[0].off < 0);
+        v.prepare(kSr, s);
+        const std::vector<float> quiet(512, 0.0f);
+        feed(quiet.data(), quiet.size());
+        ns = notes(sink.ev);
+        CHECK(ns.size() == 1 && ns[0].off >= 0);
+    }
+}
+
 int main() {
+    testEngineRecovery();
     testAttackDelay();
     testVelocityAndRelease();
     testSequences();
