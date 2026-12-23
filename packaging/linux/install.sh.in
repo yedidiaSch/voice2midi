@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Installs @PRODUCT@ @VERSION@ for the current user. No root needed.
+#   ./install.sh              install
+#   ./install.sh --uninstall  remove
+set -euo pipefail
+: "${HOME:?HOME is not set}"
+
+product="@PRODUCT@"
+here="$(cd "$(dirname "$0")" && pwd)"
+vst3="$HOME/.vst3/$product.vst3"
+app="$HOME/.local/bin/$product"
+docs="$HOME/.local/share/@STEM@"
+
+case "${1:-}" in
+  "")
+    mkdir -p "$HOME/.vst3" "$HOME/.local/bin" "$docs"
+    rm -rf "$vst3"
+    cp -R "$here/$product.vst3" "$vst3"
+    install -m 755 "$here/$product" "$app"
+    cp "$here/LICENSE" "$here/INSTALL.md" "$docs/"
+    echo "Installed:"
+    echo "  $vst3"
+    echo "  $app"
+    echo "  $docs"
+    ;;
+  --uninstall)
+    rm -rf "$vst3"
+    rm -f "$app" "$docs/LICENSE" "$docs/INSTALL.md"
+    rmdir "$docs" 2>/dev/null || true
+    echo "Removed $product."
+    ;;
+  *)
+    echo "usage: $0 [--uninstall]" >&2
+    exit 2
+    ;;
+esac

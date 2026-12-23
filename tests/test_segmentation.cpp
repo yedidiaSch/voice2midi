@@ -4,6 +4,7 @@
 #include <functional>
 #include <vector>
 
+#include "engine/voice_to_midi.hpp"
 #include "midi/note_segmenter.hpp"
 
 static int gFailures = 0;
@@ -217,7 +218,167 @@ static void testEarlySteps() {
     }
 }
 
+// Velocity (MIDI 1..127) of a tone whose amplitude ramps linearly over `attack`
+// seconds up to `finalDb`; also checks that pressure follows the real level.
+static int swellVelocity(float finalDb, double attack) {
+    NoteSegmenter seg;
+    seg.prepare(kSr, kHop, 80.0f);
+    const RuntimeSettings rt;
+    ExprEvent out[NoteSegmenter::kMaxEventsPerFrame];
+    int velocity = -1, notes = 0;
+    float pressure = 0;
+    for (int f = 0; f < 400; ++f) {
+        const double u = (f - 20) * kHop / kSr;
+        FeatureFrame fr{};
+        fr.time = f * kHop;
+        fr.voiced = u > 0;
+        fr.levelDb = u > 0 ? finalDb + 20.0f * std::log10(static_cast<float>(std::min(1.0, u / attack))) : -90.0f;
+        fr.f0 = fr.voiced ? 261.63f : 0.0f;
+        const int n = seg.push(fr, out);
+        for (int k = 0; k < n; ++k) {
+            if (out[k].type == ExprEvent::Type::NoteOn) {
+                ++notes;
+                velocity = static_cast<int>(std::lround(1.0f + out[k].velocity * 126.0f));
+            } else if (out[k].type == ExprEvent::Type::Pressure) {
+                pressure = out[k].pressure;
+            }
+        }
+    }
+    CHECK(notes == 1);
+    CHECK(std::fabs(pressure - (finalDb - rt.dynMinDb) / (rt.dynMaxDb - rt.dynMinDb)) < 0.02f);
+    return velocity;
+}
+
+static void testSoftAttackVelocity() {
+    const float levels[] = {-35.7f, -23.7f, -11.4f};
+    int fast[3] = {};
+    for (double ms : {10.0, 30.0, 50.0, 100.0, 150.0, 200.0, 300.0}) {
+        int v[3];
+        for (int i = 0; i < 3; ++i) v[i] = swellVelocity(levels[i], ms / 1000);
+        std::printf("  attack %3.0f ms: velocity %d / %d / %d\n", ms, v[0], v[1], v[2]);
+        CHECK(v[0] > 4 && v[1] > v[0] + 10 && v[2] > v[1] + 10);
+        for (int i = 0; i < 3; ++i) {
+            if (ms == 10.0) {
+                fast[i] = v[i];
+                const RuntimeSettings rt;
+                const float full = (levels[i] - rt.velMinDb) / (rt.velMaxDb - rt.velMinDb);
+                CHECK(std::abs(v[i] - static_cast<int>(std::lround(1.0f + full * 126.0f))) <= 1);
+            }
+            CHECK(v[i] <= fast[i] + 2);
+            if (ms >= 150.0) CHECK(v[i] < fast[i]);
+        }
+    }
+}
+
+// Velocities of all note-ons for a level curve db(seconds) on one held pitch.
+static std::vector<int> attacks(float lookaheadMs, double seconds, const std::function<float(double)>& db) {
+    NoteSegmenter seg;
+    seg.prepare(kSr, kHop, lookaheadMs);
+    ExprEvent out[NoteSegmenter::kMaxEventsPerFrame];
+    std::vector<int> velocities;
+    const auto total = static_cast<int>((seconds + 0.5) * kSr / kHop);
+    for (int f = 0; f < total; ++f) {
+        const double u = f * kHop / kSr - 0.05;
+        FeatureFrame fr{};
+        fr.time = f * kHop;
+        fr.voiced = u > 0 && u < seconds;
+        fr.levelDb = fr.voiced ? db(u) : -90.0f;
+        fr.f0 = fr.voiced ? 261.63f : 0.0f;
+        const int n = seg.push(fr, out);
+        for (int k = 0; k < n; ++k)
+            if (out[k].type == ExprEvent::Type::NoteOn)
+                velocities.push_back(static_cast<int>(std::lround(1.0f + out[k].velocity * 126.0f)));
+    }
+    return velocities;
+}
+
+// A short lookahead allows notes as short as 35 ms: one swell is still one attack,
+// while a tongued re-attack that early is still a new one.
+static void testShortLookaheadAttacks() {
+    for (float look : {40.0f, 50.0f, 60.0f, 80.0f}) {
+        for (double attack : {0.04, 0.08, 0.15, 0.3}) {
+            const auto v = attacks(look, 0.8, [&](double u) {
+                return -12.0f + 20.0f * std::log10(static_cast<float>(std::min(1.0, u / attack)));
+            });
+            CHECK(v.size() == 1);
+        }
+        const auto tongued = attacks(look, 0.8, [](double u) { return u > 0.3 && u < 0.33 ? -35.0f : -12.0f; });
+        CHECK(tongued.size() == 2);
+    }
+}
+
+// A long lookahead must not give a soft note the loudness of what follows it.
+static void testVelocityNotFromNextNote() {
+    for (double length : {0.1, 0.15}) {
+        const auto v = attacks(200.0f, length + 0.4, [&](double u) { return u < length ? -35.0f : -11.0f; });
+        const auto alone = attacks(200.0f, length, [](double) { return -35.0f; });
+        CHECK(!v.empty() && !alone.empty() && v.front() == alone.front());
+    }
+}
+
+// The same two cases on real audio through the whole engine.
+struct AudioSink : MidiSink {
+    std::vector<int> vel;
+    void add(const std::uint8_t* b, int, int) override {
+        if ((b[0] & 0xF0) == 0x90 && b[2]) vel.push_back(b[2]);
+    }
+};
+
+static void voice(std::vector<float>& x, double seconds, double midi, const std::function<double(double)>& amp) {
+    double phase = 0;
+    for (int i = 0; i < static_cast<int>(seconds * kSr); ++i) {
+        const double t = i / kSr;
+        phase += 2 * 3.14159265358979 * 440.0 * std::exp2((midi - 69.0) / 12.0) / kSr;
+        const double env = std::max(0.0, std::min({1.0, t / 0.01, (seconds - t) / 0.01}));
+        double s = 0;
+        for (int h = 1; h <= 4; ++h) s += std::sin(h * phase) / h;
+        x.push_back(static_cast<float>(amp(t) * env * s * 0.6));
+    }
+}
+
+static std::vector<int> play(std::vector<float> x, float lookaheadMs) {
+    x.insert(x.end(), static_cast<std::size_t>(0.5 * kSr), 0.0f);
+    Settings st;
+    st.lookaheadMs = lookaheadMs;
+    Voice2Midi v;
+    v.prepare(kSr, st);
+    AudioSink sink;
+    for (std::size_t p = 0; p < x.size(); p += 512)
+        v.process(x.data() + p, static_cast<int>(std::min<std::size_t>(512, x.size() - p)), sink);
+    return sink.vel;
+}
+
+static void testAudioAttacks() {
+    for (float look : {40.0f, 50.0f, 60.0f, 70.0f, 80.0f}) {
+        int doubled = 0;
+        for (double attack : {0.04, 0.08, 0.15, 0.3}) {
+            for (double a : {0.03, 0.12, 0.5}) {
+                std::vector<float> x(4800, 0.0f);
+                voice(x, 0.8, 60, [&](double t) { return a * std::min(1.0, t / attack); });
+                doubled += play(x, look).size() > 1;
+            }
+        }
+        std::printf("  lookahead %.0f ms: %d of 12 swells attacked twice\n", look, doubled);
+        CHECK(doubled == 0);
+    }
+    for (double length : {0.1, 0.15, 0.4}) {
+        for (double gap : {0.0, 0.03, 0.06}) {
+            std::vector<float> x(4800, 0.0f);
+            voice(x, length, 60, [](double) { return 0.03; });
+            x.insert(x.end(), static_cast<std::size_t>(gap * kSr), 0.0f);
+            const auto alone = play(x, 200.0f);
+            voice(x, 0.5, 64, [](double) { return 0.5; });
+            const auto followed = play(x, 200.0f);
+            CHECK(!alone.empty() && !followed.empty() && followed.front() <= alone.front() + 5);
+        }
+    }
+}
+
 int main() {
+    testAudioAttacks();
+    testShortLookaheadAttacks();
+    testVelocityNotFromNextNote();
+    testSoftAttackVelocity();
     testImmediateVibrato();
     testEarlySteps();
     testVibrato();

@@ -1,0 +1,132 @@
+# Generated from cmake/package.cmake.in. Builds the package for this platform
+# from an already built tree:
+#   cmake -DCONFIG=Release -P <build>/package.cmake
+# Output: <build>/packages/
+cmake_minimum_required(VERSION 3.22)
+
+set(PRODUCT "@V2M_PRODUCT_NAME@")
+set(COMPANY "@V2M_COMPANY_NAME@")
+set(BUNDLE_ID "@V2M_BUNDLE_ID@")
+set(VERSION "@PROJECT_VERSION@")
+set(STEM "@V2M_FILE_STEM@")
+set(SOURCE "@CMAKE_CURRENT_SOURCE_DIR@")
+set(BUILD "@CMAKE_BINARY_DIR@")
+if(NOT CONFIG)
+  set(CONFIG Release)
+endif()
+set(ARTEFACTS "@V2M_ARTEFACTS@/${CONFIG}")
+set(OUT "${BUILD}/packages")
+set(WORK "${BUILD}/package-work")
+file(REMOVE_RECURSE "${OUT}" "${WORK}")
+file(MAKE_DIRECTORY "${OUT}" "${WORK}")
+
+# ############################################################################
+# SIGNING GOES HERE. Every release is currently UNSIGNED.
+# This is called for each plugin and app before it is packaged (kind "binary")
+# and for each finished installer or archive (kind "package"). Add codesign /
+# signtool for binaries, and productsign + notarytool / signtool for packages.
+# ############################################################################
+function(v2m_sign kind path)
+endfunction()
+
+function(v2m_run)
+  execute_process(COMMAND ${ARGV} WORKING_DIRECTORY "${WORK}" RESULT_VARIABLE result)
+  if(NOT result EQUAL 0)
+    message(FATAL_ERROR "Command failed (${result}): ${ARGV}")
+  endif()
+endfunction()
+
+# Signs a built plugin or app and copies it into a directory.
+function(v2m_stage path destination)
+  if(NOT EXISTS "${path}")
+    message(FATAL_ERROR "Not built: ${path}")
+  endif()
+  v2m_sign(binary "${path}")
+  file(COPY "${path}" DESTINATION "${destination}" USE_SOURCE_PERMISSIONS)
+endfunction()
+
+set(DOCS "${SOURCE}/LICENSE" "${SOURCE}/docs/INSTALL.md")
+
+if(CMAKE_HOST_WIN32)
+  set(stage "${WORK}/stage")
+  v2m_stage("${ARTEFACTS}/VST3/${PRODUCT}.vst3" "${stage}")
+  v2m_stage("${ARTEFACTS}/Standalone/${PRODUCT}.exe" "${stage}")
+  file(COPY ${DOCS} DESTINATION "${stage}")
+  set(package "${OUT}/${STEM}-${VERSION}-windows-x64-setup.exe")
+  file(TO_NATIVE_PATH "${stage}" STAGE_NATIVE)
+  file(TO_NATIVE_PATH "${OUT}" OUT_NATIVE)
+  configure_file("${SOURCE}/packaging/windows/installer.iss.in" "${WORK}/installer.iss" @ONLY)
+  find_program(ISCC NAMES ISCC iscc PATHS "C:/Program Files (x86)/Inno Setup 6" "C:/Program Files/Inno Setup 6")
+  if(NOT ISCC)
+    message(FATAL_ERROR "Inno Setup 6 (ISCC.exe) not found")
+  endif()
+  v2m_run("${ISCC}" "${WORK}/installer.iss")
+
+elseif(CMAKE_HOST_APPLE)
+  set(ARCHS "@CMAKE_OSX_ARCHITECTURES@")
+  set(MIN_MACOS "@CMAKE_OSX_DEPLOYMENT_TARGET@")
+  if(NOT ARCHS)
+    set(ARCHS "@CMAKE_SYSTEM_PROCESSOR@")
+  endif()
+  if(NOT MIN_MACOS)
+    set(MIN_MACOS 11.0)
+  endif()
+  list(LENGTH ARCHS count)
+  if(count GREATER 1)
+    set(ARCH_NAME universal)
+  else()
+    set(ARCH_NAME "${ARCHS}")
+  endif()
+  string(REPLACE ";" "," HOST_ARCHS "${ARCHS}")
+
+  # One component package per format, each with its standard folder.
+  function(v2m_component name bundle folder)
+    set(root "${WORK}/root-${name}")
+    v2m_stage("${bundle}" "${root}/${folder}")
+    # Bundles are relocatable by default: the installer would then update any
+    # copy it finds on the disk instead of installing into the standard folder.
+    v2m_run(pkgbuild --analyze --root "${root}" "${WORK}/${name}.plist")
+    # The list is empty if pkgbuild does not see a bundle, and then there is
+    # nothing to relocate and no entry to change.
+    execute_process(COMMAND plutil -extract 0 xml1 -o - "${WORK}/${name}.plist"
+                    RESULT_VARIABLE no_bundle OUTPUT_QUIET ERROR_QUIET)
+    if(no_bundle)
+      message(STATUS "pkgbuild lists no bundle for ${name}")
+    else()
+      v2m_run(plutil -replace 0.BundleIsRelocatable -bool NO "${WORK}/${name}.plist")
+    endif()
+    v2m_run(pkgbuild --root "${root}" --component-plist "${WORK}/${name}.plist" --install-location /
+            --identifier "${BUNDLE_ID}.${name}.pkg" --version "${VERSION}" "${WORK}/${name}.pkg")
+  endfunction()
+  v2m_component(vst3 "${ARTEFACTS}/VST3/${PRODUCT}.vst3" "Library/Audio/Plug-Ins/VST3")
+  v2m_component(au "${ARTEFACTS}/AU/${PRODUCT}.component" "Library/Audio/Plug-Ins/Components")
+  v2m_component(app "${ARTEFACTS}/Standalone/${PRODUCT}.app" "Applications")
+
+  file(COPY ${DOCS} DESTINATION "${WORK}/root-docs/Library/Application Support/${PRODUCT}")
+  v2m_run(pkgbuild --root "${WORK}/root-docs" --install-location /
+          --identifier "${BUNDLE_ID}.docs.pkg" --version "${VERSION}" "${WORK}/docs.pkg")
+
+  file(COPY "${SOURCE}/LICENSE" DESTINATION "${WORK}/resources")
+  configure_file("${SOURCE}/packaging/macos/distribution.xml.in" "${WORK}/distribution.xml" @ONLY)
+  set(package "${OUT}/${STEM}-${VERSION}-macos-${ARCH_NAME}.pkg")
+  v2m_run(productbuild --distribution "${WORK}/distribution.xml" --package-path "${WORK}"
+          --resources "${WORK}/resources" "${package}")
+
+else()
+  set(name "${STEM}-${VERSION}-linux-@CMAKE_SYSTEM_PROCESSOR@")
+  set(stage "${WORK}/${name}")
+  v2m_stage("${ARTEFACTS}/VST3/${PRODUCT}.vst3" "${stage}")
+  v2m_stage("${ARTEFACTS}/Standalone/${PRODUCT}" "${stage}")
+  file(COPY ${DOCS} DESTINATION "${stage}")
+  configure_file("${SOURCE}/packaging/linux/install.sh.in" "${stage}/install.sh" @ONLY NEWLINE_STYLE LF)
+  file(CHMOD "${stage}/install.sh" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE
+       GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+  set(package "${OUT}/${name}.tar.gz")
+  v2m_run("${CMAKE_COMMAND}" -E tar czf "${package}" "${name}")
+endif()
+
+if(NOT EXISTS "${package}")
+  message(FATAL_ERROR "Package was not created: ${package}")
+endif()
+v2m_sign(package "${package}")
+message(STATUS "Package (UNSIGNED): ${package}")

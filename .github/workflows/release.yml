@@ -1,0 +1,59 @@
+name: Release
+
+# Only a pushed v* tag. Never add pull_request here: the publish job can write.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  # The same build, tests, pluginval and package tests as on every pull request.
+  build:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  publish:
+    name: draft release
+    needs: build
+    # Explicit, because ci.yml has a job that is skipped here (the accuracy gate).
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # this job alone; it runs no code from the repository
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: packages
+
+      - name: SHA-256 checksums
+        working-directory: packages
+        run: |
+          sha256sum -- * > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt .
+          cat SHA256SUMS.txt
+          test "$(wc -l < SHA256SUMS.txt)" -eq 3
+
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          {
+            echo "**These builds are not signed or notarised.** Your system will warn you:"
+            echo "read [INSTALL.md]($SOURCE_URL/blob/$GITHUB_REF_NAME/docs/INSTALL.md) first."
+            echo "Verify downloads against SHA256SUMS.txt."
+            echo
+            echo "Licensed under the AGPLv3. Source: $SOURCE_URL/tree/$GITHUB_REF_NAME"
+            echo "(clone with --recurse-submodules; GitHub's source archives leave out JUCE)."
+          } > notes.md
+          extra=()
+          case "$GITHUB_REF_NAME" in *-*) extra=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" packages/* --draft --verify-tag \
+            --title "$GITHUB_REF_NAME" --notes-file notes.md "${extra[@]}"
