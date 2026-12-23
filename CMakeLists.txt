@@ -13,7 +13,12 @@ option(V2M_BUILD_PLUGIN "Build the JUCE VST3/Standalone plugin" ON)
 option(V2M_BUILD_TOOLS "Build CLI tools (tuner, wav2mid)" ON)
 
 find_package(Threads REQUIRED)
-set(WARN -Wall -Wextra -Wpedantic)
+if(MSVC)
+  set(WARN /W4)
+  add_compile_options(/utf-8) # sources and string literals contain non-ASCII characters
+else()
+  set(WARN -Wall -Wextra -Wpedantic)
+endif()
 
 # ---------------- core (no JUCE, real-time safe engine) ----------------
 add_library(v2m_core STATIC
@@ -33,12 +38,18 @@ target_include_directories(v2m_core PUBLIC src)
 target_link_libraries(v2m_core PUBLIC Threads::Threads)
 target_compile_options(v2m_core PRIVATE ${WARN})
 # Let the YIN difference loop vectorize (float reduction needs reassociation).
-set_source_files_properties(src/dsp/yin.cpp PROPERTIES
-  COMPILE_OPTIONS "-fassociative-math;-fno-signed-zeros;-fno-trapping-math")
+if(MSVC)
+  set(V2M_YIN_FLAGS "/fp:fast")
+else()
+  set(V2M_YIN_FLAGS "-fassociative-math;-fno-signed-zeros;-fno-trapping-math")
+endif()
+set_source_files_properties(src/dsp/yin.cpp PROPERTIES COMPILE_OPTIONS "${V2M_YIN_FLAGS}")
 
 # ---------------- CLI tools ----------------
 if(V2M_BUILD_TOOLS)
-  find_package(PkgConfig)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux") # ALSA only; skips stray pkg-config installs elsewhere
+    find_package(PkgConfig)
+  endif()
   if(PkgConfig_FOUND)
     pkg_check_modules(ALSA IMPORTED_TARGET alsa)
   endif()
@@ -75,20 +86,33 @@ add_test(NAME v2m_tests COMMAND v2m_tests)
 if(V2M_BUILD_PLUGIN AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/JUCE/CMakeLists.txt)
   add_subdirectory(third_party/JUCE EXCLUDE_FROM_ALL)
 
+  set(V2M_FORMATS VST3 Standalone)
+  if(APPLE)
+    list(APPEND V2M_FORMATS AU)
+  endif()
+  # On Windows the system VST3 folder needs administrator rights, so copying is opt-in there.
+  if(WIN32)
+    set(V2M_COPY_DEFAULT OFF)
+  else()
+    set(V2M_COPY_DEFAULT ON)
+  endif()
+  option(V2M_COPY_PLUGIN "Install the plugin into the user's plugin folder after building" ${V2M_COPY_DEFAULT})
+
   juce_add_plugin(Voice2Midi
     PRODUCT_NAME "Voice2Midi"
     COMPANY_NAME "toneDetector"
     BUNDLE_ID "com.tonedetector.voice2midi"
     PLUGIN_MANUFACTURER_CODE Tndt
     PLUGIN_CODE V2md
-    FORMATS VST3 Standalone
+    FORMATS ${V2M_FORMATS}
+    MICROPHONE_PERMISSION_ENABLED TRUE # macOS standalone gets no input without it
     IS_SYNTH FALSE
     NEEDS_MIDI_INPUT FALSE
     NEEDS_MIDI_OUTPUT TRUE
     IS_MIDI_EFFECT FALSE
     EDITOR_WANTS_KEYBOARD_FOCUS FALSE
     VST3_CATEGORIES Fx Analyzer
-    COPY_PLUGIN_AFTER_BUILD TRUE)
+    COPY_PLUGIN_AFTER_BUILD ${V2M_COPY_PLUGIN})
 
   target_sources(Voice2Midi PRIVATE
     src/plugin/PluginProcessor.cpp
