@@ -92,6 +92,9 @@ add_test(NAME segmentation_tests COMMAND segmentation_tests)
 add_executable(live_tests tests/test_live.cpp)
 target_link_libraries(live_tests PRIVATE v2m_core)
 add_test(NAME live_tests COMMAND live_tests)
+add_executable(qa_tests tests/test_qa.cpp)
+target_link_libraries(qa_tests PRIVATE v2m_core)
+add_test(NAME qa_tests COMMAND qa_tests)
 
 # ---------------- JUCE plugin ----------------
 if(V2M_BUILD_PLUGIN AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/JUCE/CMakeLists.txt)
