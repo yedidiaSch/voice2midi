@@ -7,30 +7,30 @@
 namespace tone {
 namespace {
 constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
-// Semitones beyond the 0.5 boundary before a legato step counts. Calibrated on real
-// singing (tools/v2m_eval.py, vocadito): 0.15 split 38% of sung notes; singers drift
-// 30-40 cents inside a note, and many sit near a boundary.
-constexpr float kLegatoHysteresis = 0.35f;
+// Strictness (RuntimeSettings, 0..1) sets two things for Retrigger legato steps:
+//  - hysteresis: semitones beyond the 0.5 boundary before a step counts;
+//  - centre window: legato decisions use the median pitch over a window that also
+//    reaches this far back into the note. Vibrato is a 4-7 Hz oscillation around
+//    the note; a window close to one cycle has its median at the centre, so vibrato
+//    stops crossing semitone boundaries. A real step still flips the median within
+//    about (past - forward) / 2 of the step.
+// Default 0.5 = 0.35 st and 60 ms, the best note F-measure on real singing
+// (tools/v2m_eval.py, vocadito). 1.0 = 0.15 st and no look-back, the old behaviour,
+// which split 38% of sung notes.
+constexpr float kHystLoose = 0.55f, kHystStrict = 0.15f;
+constexpr float kCenterPastMaxMs = 120.0f;
 constexpr float kInNoteGateDrop = 6.0f;     // dB of gate hysteresis inside a note
 constexpr float kMinDwellMs = 80.0f;        // shorter stays on a semitone mid-glide are passing tones
 constexpr float kMaxSettledTravel = 0.5f;   // semitones of drift allowed inside the decision window
 constexpr float kMaxUnconfirmedJump = 4.0f; // larger in-note pitch jumps must persist...
 constexpr float kJumpConfirmMs = 40.0f;     // ...this long, or they are detector glitches
-// Legato decisions use the median pitch over a window that reaches this far back
-// (within the note) as well as forward. Vibrato is a 4-7 Hz oscillation around the
-// note; a window close to one cycle has its median at the centre, so vibrato no
-// longer crosses semitone boundaries. A real step still flips the median within
-// about (past - forward) / 2 of the step.
-// 60 ms gave the best note F-measure; 100 ms suppresses more vibrato splits but
-// misses more real steps (tools/v2m_eval.py on held-out singers).
-constexpr float kCenterPastMs = 60.0f;
 }  // namespace
 
 void NoteSegmenter::prepare(double sampleRate, int hop, float lookaheadMs) {
     sr_ = sampleRate;
     hop_ = hop;
     K_ = std::max(8, frames(lookaheadMs));
-    const int past = frames(std::max(40.0f, kCenterPastMs)) + 4;
+    const int past = frames(std::max(40.0f, kCenterPastMaxMs)) + 4;
     ring_.assign(static_cast<std::size_t>(K_ + past + 8), Stored{FeatureFrame{}, kNaN});
     scratch_.assign(ring_.size(), 0.0f);
     reset();
@@ -269,7 +269,10 @@ int NoteSegmenter::push(const FeatureFrame& f, ExprEvent* out) {
 
     if (age >= minNoteF) {
         // Legato pitch change: the next minNote settles on a different semitone.
-        const std::int64_t back = std::max<std::int64_t>(noteStart_, t - frames(kCenterPastMs));
+        const float strict = std::clamp(rt_.strictness, 0.0f, 1.0f);
+        const float hysteresis = kHystLoose + (kHystStrict - kHystLoose) * strict;
+        const int pastF = static_cast<int>(std::lround((1.0f - strict) * kCenterPastMaxMs * 0.001f * sr_ / hop_));
+        const std::int64_t back = std::max<std::int64_t>(noteStart_, t - pastF);
         const float med = rt_.legato == LegatoMode::Retrigger ? medianSmooth(back, t + minNoteF)
                                                                : medianSmooth(t, t + minNoteF);
         if (!std::isnan(med)) {
@@ -278,7 +281,7 @@ int NoteSegmenter::push(const FeatureFrame& f, ExprEvent* out) {
             const float bendLimit = static_cast<float>(rt_.mode == OutputMode::Mpe ? rt_.mpeBendRange : rt_.monoBendRange) - 0.5f;
             bool change = false;
             if (rt_.legato == LegatoMode::Retrigger) {
-                if (target != note_ && dist > 0.5f + kLegatoHysteresis) {
+                if (target != note_ && dist > 0.5f + hysteresis) {
                     int onTarget = 0, total = 0;
                     for (std::int64_t i = t; i <= t + minNoteF; ++i) {
                         const float m = smoothMidi(i);

@@ -170,6 +170,27 @@ static void testVibrato() {
     CHECK(hi > 0.2f && hi < 0.4f && lo < -0.2f && lo > -0.4f);
 }
 
+// A singer holding a note 40 cents sharp with a wide vibrato swings across the
+// semitone boundary. Loose strictness keeps one note (the swing goes to pitch
+// bend); strict follows the boundary crossings.
+static void testStrictness() {
+    std::vector<Point> c;
+    c.push_back({0.1, 69.4f, -120});
+    for (double t = 0.11; t < 2.0; t += 0.005)
+        c.push_back({t, static_cast<float>(69.4 + 0.6 * std::sin(2 * std::numbers::pi * 5.5 * t)), -10});
+    c.push_back({2.01, 69.4f, -120});
+    const auto x = synth(c);
+    Settings loose, strict;
+    loose.rt.strictness = 0.0f;
+    strict.rt.strictness = 1.0f;
+    auto nl = notes(run(x, loose));
+    auto ns = notes(run(x, strict));
+    dump("wide vibrato, loose", nl);
+    dump("wide vibrato, strict", ns);
+    CHECK(nl.size() == 1);
+    CHECK(ns.size() > nl.size());
+}
+
 // Real singers glide 50-120 ms between legato notes; the passing semitones must
 // not become notes, also with the short lookahead used live.
 static void testLegatoGlidesNoPassingNotes() {
@@ -319,6 +340,7 @@ int main() {
     testLegatoGlidesNoPassingNotes();
     testOctaveGlitchIgnored();
     testVibrato();
+    testStrictness();
     testTonguedRepeat();
     testVelocity();
     testGlide();

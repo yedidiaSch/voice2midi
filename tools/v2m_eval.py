@@ -63,7 +63,7 @@ OFFSET_MIN = 0.05     # s
 # Engine parameters that the evaluator may pass to wav2mid (name -> flag).
 PARAMS = {
     "preset": "--preset", "mode": "--mode", "legato": "--legato", "gate": "--gate",
-    "sens": "--sens", "min-note": "--min-note", "gap": "--gap", "lookahead": "--lookahead",
+    "sens": "--sens", "strict": "--strict", "min-note": "--min-note", "gap": "--gap", "lookahead": "--lookahead",
     "min-hz": "--min-hz", "max-hz": "--max-hz", "a4": "--a4", "block": "--block",
 }
 # Scoring is on the note sequence, so default to plain retriggered notes.

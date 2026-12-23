@@ -44,6 +44,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout Voice2MidiProcessor::createL
     l.add(std::make_unique<AudioParameterFloat>(ParameterID{"gate", 1}, "Gate", NormalisableRange<float>(-80.f, -20.f, 0.5f), -50.f, db));
     l.add(std::make_unique<AudioParameterFloat>(ParameterID{"sens", 1}, "Onset Sensitivity", NormalisableRange<float>(0.f, 1.f, 0.01f), 0.5f));
     l.add(std::make_unique<AudioParameterFloat>(ParameterID{"minNote", 1}, "Min Note Length", NormalisableRange<float>(20.f, 200.f, 1.f), 60.f, ms));
+    l.add(std::make_unique<AudioParameterFloat>(ParameterID{"strict", 1}, "Note Strictness", NormalisableRange<float>(0.f, 1.f, 0.01f), 0.5f));
     l.add(std::make_unique<AudioParameterFloat>(ParameterID{"gap", 1}, "Gap Bridging", NormalisableRange<float>(10.f, 200.f, 1.f), 40.f, ms));
     l.add(std::make_unique<AudioParameterFloat>(ParameterID{"velMin", 1}, "Velocity Floor", NormalisableRange<float>(-70.f, -10.f, 0.5f), -40.f, db));
     l.add(std::make_unique<AudioParameterFloat>(ParameterID{"velMax", 1}, "Velocity Ceiling", NormalisableRange<float>(-40.f, 0.f, 0.5f), -6.f, db));
@@ -80,6 +81,7 @@ tone::RuntimeSettings Voice2MidiProcessor::runtimeFromParams() const {
     r.onsetSensitivity = pf(apvts_, "sens");
     r.minNoteMs = pf(apvts_, "minNote");
     r.gapMs = pf(apvts_, "gap");
+    r.strictness = pf(apvts_, "strict");
     r.velMinDb = pf(apvts_, "velMin");
     r.velMaxDb = pf(apvts_, "velMax");
     r.velCurve = pf(apvts_, "velCurve");

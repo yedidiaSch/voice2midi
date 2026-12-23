@@ -82,11 +82,29 @@ Sensitivity, minimum note and gap barely move the score: the splits came from
 legato decisions, not from onsets (Glide mode, which never retriggers on pitch,
 has a 0.4% split rate).
 
+## Note Strictness
+
+The look-back window and the hysteresis are one setting, Note Strictness (0..1,
+default 0.5). 0 favours expression: the voice's movement stays inside one note as
+pitch bend. 1 is the old behaviour: a new note on every clear semitone step.
+
+| Strictness | vocadito F | precision / recall | split rate | my voice: vibrato | my voice: count error |
+|---|---|---|---|---|---|
+| 0 (loose) | 0.442 | 0.490 / 0.403 | 6.9% | 2 | 8 |
+| 0.25 | 0.480 | 0.517 / 0.448 | 9.4% | 3 | 10 |
+| **0.5 (default)** | **0.507** | 0.518 / 0.497 | 14.6% | 8 | 15 |
+| 0.75 | 0.495 | 0.466 / 0.527 | 25.2% | 19 | 32 |
+| 1 (strict, old) | 0.454 | 0.388 / 0.547 | 38.8% | 28 | 47 |
+
+Missing a quick note on the loose side is acceptable by design: the pitch bend
+still carries what was sung, and a singer who is off pitch is heard as off pitch.
+
 ## What is still wrong
 
-1. **Recall fell** (0.55 to 0.50). Some real short steps are now missed. A
-   vibrato detector (4-7 Hz oscillation in the pitch) could use the wide window
-   only during vibrato.
+1. **Recall fell** (0.55 to 0.50) at the default strictness. Some real short
+   steps are now missed; the strict end of the knob gets them back. A vibrato
+   detector (4-7 Hz oscillation in the pitch) could use the wide window only
+   during vibrato, and so raise recall without more splits.
 2. **Tuning offset.** My voice sits about 40 cents sharp of the grid, right on the
    F#/G boundary. Setting A4 to 450 Hz cuts my vibrato to 1-5 notes. A per-singer
    reference that the engine learns from the first seconds of singing would fix

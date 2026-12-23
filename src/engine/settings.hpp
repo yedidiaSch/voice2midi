@@ -18,6 +18,10 @@ struct RuntimeSettings {
     float onsetSensitivity = 0.5f;  // 0..1, higher = more re-articulations
     float minNoteMs = 60.0f;
     float gapMs = 40.0f;            // unvoiced gaps shorter than this are bridged
+    // Retrigger legato: how readily a pitch movement inside a held note becomes a
+    // new note. 0 = loose (vibrato, drift and slides stay one note, carried by pitch
+    // bend), 1 = strict (a new note on every clear semitone step).
+    float strictness = 0.5f;
 
     float velMinDb = -40.0f, velMaxDb = -6.0f, velCurve = 1.0f;
     float dynMinDb = -50.0f, dynMaxDb = -6.0f;

@@ -233,6 +233,7 @@ arguments to see all options.
 | Gate | −50 dB | Input level below this counts as silence |
 | Onset Sensitivity | 0.50 | How easily a re-attack starts a new note |
 | Min Note Length | 60 ms | Shorter events are ignored |
+| Note Strictness | 0.50 | Retrigger only. 0 = loose: vibrato, drift and slides stay one note, carried by pitch bend. 1 = strict: a new note on every clear semitone step |
 | Gap Bridging | 40 ms | Unvoiced gaps shorter than this keep the note alive |
 | Velocity Floor / Ceiling / Curve | −40 / −6 dB / 1.0 | Attack level → velocity mapping |
 | Dynamics Floor / Ceiling | −50 / −6 dB | Level → pressure / CC mapping |
