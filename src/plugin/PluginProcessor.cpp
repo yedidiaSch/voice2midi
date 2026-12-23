@@ -61,6 +61,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout Voice2MidiProcessor::createL
     l.add(std::make_unique<AudioParameterBool>(ParameterID{"sendTimbre", 1}, "Send Timbre (CC74)", true));
     l.add(std::make_unique<AudioParameterFloat>(ParameterID{"lookahead", 1}, "Lookahead", NormalisableRange<float>(40.f, 200.f, 1.f), 80.f, ms));
     l.add(std::make_unique<AudioParameterBool>(ParameterID{"monitor", 1}, "Pass Audio Through", true));
+    // Added after 0.1.0 (version hint 2). Sessions saved without it load the default, Studio.
+    l.add(std::make_unique<AudioParameterChoice>(ParameterID{"live", 2}, "Timing Mode", StringArray{"Studio", "Live"}, 0));
     return l;
 }
 
@@ -70,6 +72,7 @@ tone::Settings Voice2MidiProcessor::structuralFromParams() const {
     s.minHz = tone::kPresets[p].minHz;
     s.maxHz = tone::kPresets[p].maxHz;
     s.lookaheadMs = pf(apvts_, "lookahead");
+    s.live = pf(apvts_, "live") > 0.5f;
     s.rt = runtimeFromParams();
     return s;
 }
@@ -106,6 +109,7 @@ void Voice2MidiProcessor::reconfigure() {
     lastRt_ = s.rt;
     lastPreset_ = static_cast<int>(pf(apvts_, "preset"));
     lastLookahead_ = s.lookaheadMs;
+    lastLive_ = s.live;
     const int L = engine_.latencySamples();
     delay_.setSize(getTotalNumOutputChannels(), L + 1);
     delay_.clear();
@@ -122,7 +126,10 @@ void Voice2MidiProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) 
 
 void Voice2MidiProcessor::timerCallback() {
     if (sampleRate_ <= 0) return;
-    if (static_cast<int>(pf(apvts_, "preset")) == lastPreset_ && std::abs(pf(apvts_, "lookahead") - lastLookahead_) <= 0.5f) return;
+    const bool live = pf(apvts_, "live") > 0.5f;
+    // Live ignores Lookahead, so editing it there must not cut the sounding note.
+    const bool lookaheadChanged = !live && std::abs(pf(apvts_, "lookahead") - lastLookahead_) > 0.5f;
+    if (static_cast<int>(pf(apvts_, "preset")) == lastPreset_ && live == lastLive_ && !lookaheadChanged) return;
     suspendProcessing(true);  // waits for the audio callback to finish
     reconfigure();
     suspendProcessing(false);
@@ -176,9 +183,9 @@ void Voice2MidiProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
         int pos = delayPos_;
         for (int i = 0; i < n; ++i) {
             const float x = numIn > 0 ? src[i] : 0.0f;
-            const float y = d[pos];
-            d[pos] = x;
+            d[pos] = x;  // write first: a ring of L+1 then delays by exactly L, also L = 0
             if (++pos == dlen) pos = 0;
+            const float y = d[pos];
             io[i] = monitor ? y : 0.0f;
         }
     }

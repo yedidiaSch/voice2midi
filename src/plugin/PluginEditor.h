@@ -22,6 +22,8 @@ private:
     juce::LookAndFeel_V4 look_;  // declared before the widgets that use it
 
     juce::ComboBox presetBox_;
+    juce::TextButton studioButton_{"Studio"}, liveButton_{"Live"};
+    std::unique_ptr<juce::ParameterAttachment> modeLink_;  // destroyed before the buttons
 
     v2m_ui::PitchDisplay pitch_;
     juce::Slider strictness_{juce::Slider::RotaryHorizontalVerticalDrag, juce::Slider::TextBoxBelow};
@@ -34,6 +36,7 @@ private:
     juce::TabbedComponent tabs_{juce::TabbedButtonBar::TabsAtTop};
 
     juce::Rectangle<int> knobPanel_, inputPanel_;
-    bool glide_ = false;
+    bool glide_ = false, live_ = false;
+    void showMode(bool live);
     std::vector<tone::TracePoint> scratch_ = std::vector<tone::TracePoint>(4096);
 };
