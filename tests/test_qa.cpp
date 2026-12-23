@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <map>
 #include <numbers>
 #include <random>
 #include <string>
@@ -338,7 +339,8 @@ static void testDoublePrepare() {
             feed(v, std::vector<float>(48000, 0.0f), s, 512);
             const std::string what = std::string(live ? "Live" : "Studio") + ": " + (useReset ? "reset()" : "prepare()") +
                                      " twice during a note loses the note-off (queue_.clear() in Voice2Midi::reset)";
-            PROBE(hanging(s.ev) == 0, what.c_str());
+            if (hanging(s.ev) != 0) std::printf("  %s\n", what.c_str());
+            CHECK(hanging(s.ev) == 0);
         }
     }
 }
@@ -470,7 +472,7 @@ static void testVibratoAndScoop() {
             std::printf(", heard %.2f at 0.8 s\n", end);
             CHECK(std::fabs(end - 62) < 0.15 && hanging(ev) == 0);
             // Live is causal and may keep the note it opened on; Studio looks ahead.
-            if (!live) PROBE(noteOns(ev) == std::vector<int>{62}, "Studio: a 150 ms scoop gives two notes (61 then 62) instead of one");
+            if (!live) CHECK(noteOns(ev) == std::vector<int>{62});
         }
     }
 }
@@ -580,7 +582,135 @@ static void testHugeBlock() {
     CHECK(noteOns(s.ev).size() == 30 && hanging(s.ev) == 0);
 }
 
+static void printNotes(const char* what, const std::vector<MidiEvent>& ev) {
+    std::printf("  %s: %zu notes [", what, noteOns(ev).size());
+    int shown = 0;
+    for (int m : noteOns(ev))
+        if (shown++ < 12) std::printf(" %d", m);
+    std::printf(" ], hanging %d\n", hanging(ev));
+}
+
+// Vibrato at many rates, depths, centres (also off pitch) and sample rates.
+static void testVibratoMatrix() {
+    for (bool live : {false, true}) {
+        int total = 0, split = 0;
+        std::map<std::pair<int, int>, int> by;  // (depth, centre) in cents -> split cases of 9
+        for (double sr : {44100.0, 48000.0, 96000.0})
+            for (double rate : {4.5, 5.5, 7.0})
+                for (double depth : {0.3, 0.5, 0.8})
+                    for (double centre : {62.0, 62.3, 62.45, 45.0, 74.0}) {
+                        std::vector<float> x;
+                        rest(x, sr, 0.1);
+                        voice(x, sr, 2.5, [&](double t) { return centre + depth * std::sin(2 * std::numbers::pi * rate * t); },
+                              [](double) { return 0.3; });
+                        rest(x, sr, 0.4);
+                        const auto ev = run(x, sr, mode(live), 512);
+                        CHECK(hanging(ev) == 0 && wellFormed(ev));
+                        ++total;
+                        if (noteOns(ev).size() != 1) {
+                            ++split;
+                            ++by[{static_cast<int>(std::lround(depth * 100)), static_cast<int>(std::lround(centre * 100))}];
+                        }
+                        // Up to +-50 cents around an in-tune centre must be one note.
+                        if (depth < 0.6 && centre == std::floor(centre)) CHECK(noteOns(ev).size() == 1);
+                    }
+        std::printf("  %s vibrato matrix: %d of %d cases are not exactly one note;", live ? "LIVE" : "STUDIO", split, total);
+        for (const auto& [k, c] : by) std::printf(" +-%d@%.2f:%d/9", k.first, k.second / 100.0, c);
+        std::printf("\n");
+    }
+}
+
+// Vibrato handling must not swallow real steps sung with vibrato.
+static void testStepsWithVibrato() {
+    for (bool live : {false, true}) {
+        for (double step : {1.0, 2.0, 4.0}) {
+            std::vector<float> x;
+            rest(x, 48000, 0.1);
+            voice(x, 48000, 3.0,
+                  [&](double t) { return 60 + (t > 1.0 && t <= 2.0 ? step : 0.0) + 0.5 * std::sin(2 * std::numbers::pi * 5.5 * t); },
+                  [](double) { return 0.3; });
+            rest(x, 48000, 0.4);
+            const auto ev = run(x, 48000, mode(live), 512);
+            char what[96];
+            std::snprintf(what, sizeof what, "%s 60 -> +%.0f -> 60 legato with vibrato", live ? "live" : "studio", step);
+            printNotes(what, ev);
+            CHECK(hanging(ev) == 0);
+            // The same without vibrato.
+            std::vector<float> y;
+            rest(y, 48000, 0.1);
+            voice(y, 48000, 3.0, [&](double t) { return 60 + (t > 1.0 && t <= 2.0 ? step : 0.0); }, [](double) { return 0.3; });
+            rest(y, 48000, 0.4);
+            const auto plain = run(y, 48000, mode(live), 512);
+            std::snprintf(what, sizeof what, "%s the same +%.0f, no vibrato", live ? "live" : "studio", step);
+            printNotes(what, plain);
+            const int top = 60 + static_cast<int>(step);
+            CHECK((noteOns(plain) == std::vector<int>{60, top, 60}));
+            if (!live) CHECK((noteOns(ev) == std::vector<int>{60, top, 60}));
+            else PROBE((noteOns(ev) == std::vector<int>{60, top, 60}), "Live: legato steps sung with vibrato get wrong note names");
+        }
+        // Plain legato scale, 150 ms per step.
+        std::vector<float> x;
+        rest(x, 48000, 0.1);
+        voice(x, 48000, 1.2, [](double t) { const int s[] = {60, 62, 64, 65, 67, 65, 64, 62}; return double(s[std::min(7, int(t / 0.15))]); },
+              [](double) { return 0.3; });
+        rest(x, 48000, 0.4);
+        const auto ev = run(x, 48000, mode(live), 512);
+        printNotes(live ? "live legato scale (8 expected)" : "studio legato scale (8 expected)", ev);
+        CHECK(noteOns(ev).size() >= 6 && hanging(ev) == 0);
+    }
+}
+
+// A note must end whatever follows it, and non-singing must not make notes.
+static void testReleaseAndNoise() {
+    std::mt19937 rng(5);
+    std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+    for (bool live : {false, true}) {
+        const char* name = live ? "live" : "studio";
+        for (double db : {-60.0, -46.0, -30.0, -10.0}) {
+            std::vector<float> x;
+            rest(x, 48000, 0.1);
+            tone_(x, 48000, 0.5, 60, 0.3);
+            const auto amp = static_cast<float>(std::pow(10.0, db / 20.0) * std::sqrt(3.0));
+            for (int i = 0; i < 96000; ++i) x.push_back(amp * u(rng));
+            const auto ev = run(x, 48000, mode(live), 512);
+            char what[96];
+            std::snprintf(what, sizeof what, "%s note then %.0f dB white noise", name, db);
+            printNotes(what, ev);
+            CHECK(hanging(ev) == 0 && noteOns(ev).size() >= 1);
+        }
+        std::vector<float> clicks(96000, 0.0f);
+        for (std::size_t i = 1000; i < clicks.size(); i += 7000) clicks[i] = 1.0f;
+        CHECK(noteOns(run(clicks, 48000, mode(live), 512)).empty());
+
+        // Mains hum below the lowest note must stay silent.
+        std::vector<float> hum;
+        for (int i = 0; i < 96000; ++i) hum.push_back(static_cast<float>(0.1 * std::sin(2 * std::numbers::pi * 50.0 * i / 48000)));
+        const auto h = run(hum, 48000, mode(live), 512);
+        printNotes(live ? "live 50 Hz hum" : "studio 50 Hz hum", h);
+
+        // Gate raised above the signal, and legato switched, while a note sounds.
+        std::vector<float> x;
+        rest(x, 48000, 0.1);
+        tone_(x, 48000, 2.0, 60, 0.05);
+        Voice2Midi v;
+        v.prepare(48000, mode(live));
+        Sink s;
+        feed(v, {x.begin(), x.begin() + 24000}, s, 512);
+        CHECK(hanging(s.ev) == 1);
+        RuntimeSettings r;
+        r.gateDb = -20.0f;
+        r.legato = LegatoMode::Glide;
+        v.setRuntime(r);
+        feed(v, {x.begin() + 24000, x.begin() + 72000}, s, 512);
+        std::printf("  %s gate raised above a sounding note: hanging %d\n", name, hanging(s.ev));
+        CHECK(hanging(s.ev) == 0);
+    }
+}
+
 int main() {
+    testVibratoMatrix();
+    testStepsWithVibrato();
+    testReleaseAndNoise();
     CHECK(RuntimeSettings{}.strictness == 0.5f);  // owner's product rule
     testSampleRatesAndBlocks();
     testLevels();
