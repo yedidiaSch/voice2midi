@@ -894,8 +894,7 @@ static void testSoftAttackRatesAndLookahead() {
                     rest(x, sr, 0.5);
                     const auto vel = velocities(run(x, sr, st, 441));
                     CHECK(!vel.empty());
-                    if (look >= 80.0f) CHECK(vel.size() == 1);
-                    else PROBE(vel.size() == 1, "Studio lookahead 40 ms: one soft swell is attacked twice");
+                    CHECK(vel.size() == 1);
                     v[i++] = vel.empty() ? 0 : vel.front();
                 }
                 if (sr == 48000.0)
@@ -925,7 +924,41 @@ static void testDoubleAttackByLookahead() {
                 }
             }
             std::printf("  %s lookahead %.0f ms: %d of %d swells attacked twice\n", live ? "live" : "studio", look, doubled, total);
-            if (live || look >= 80.0f) CHECK(doubled == 0);
+            CHECK(doubled == 0);
+        }
+    }
+}
+
+// The short-lookahead re-attack guard switches off at 70 ms: both sides of that
+// edge, at the common sample rates, and it must not swallow real repeated notes.
+static void testReattackGuardEdges() {
+    for (double sr : {44100.0, 48000.0, 96000.0}) {
+        for (float look : {40.0f, 45.0f, 55.0f, 65.0f, 69.0f, 70.0f, 75.0f}) {
+            Settings st;
+            st.lookaheadMs = look;
+            int doubled = 0;
+            for (double attack : {0.06, 0.1, 0.2, 0.4}) {
+                for (double a : {0.02, 0.06, 0.25, 0.8}) {
+                    std::vector<float> x;
+                    rest(x, sr, 0.1);
+                    voice(x, sr, 0.8, [](double) { return 60.0; }, [&](double t) { return a * std::min(1.0, t / attack); });
+                    rest(x, sr, 0.5);
+                    doubled += noteOns(run(x, sr, st, 512)).size() != 1;
+                }
+            }
+            if (doubled) std::printf("  sr %.0f lookahead %.0f: %d of 16 swells not exactly one note\n", sr, look, doubled);
+            CHECK(doubled == 0);
+            // Same pitch repeated, note-ons 90 to 180 ms apart.
+            for (double len : {0.07, 0.1, 0.15}) {
+                std::vector<float> x;
+                rest(x, sr, 0.1);
+                for (int k = 0; k < 4; ++k) { tone_(x, sr, len, 60, 0.3); rest(x, sr, 0.03); }
+                rest(x, sr, 0.5);
+                const auto ev = run(x, sr, st, 512);
+                if (noteOns(ev).size() != 4)
+                    std::printf("  sr %.0f lookahead %.0f: 4 repeats of %.0f ms gave %zu notes\n", sr, look, len * 1000, noteOns(ev).size());
+                CHECK(noteOns(ev).size() == 4 && hanging(ev) == 0);
+            }
         }
     }
 }
@@ -934,8 +967,8 @@ static void testDoubleAttackByLookahead() {
 // nor from a crescendo sung after the attack.
 static void testVelocityNotBorrowed() {
     for (bool live : {false, true}) {
-        for (float look : {80.0f, 200.0f}) {
-            if (live && look > 80.0f) continue;  // Live ignores lookahead
+        for (float look : {40.0f, 80.0f, 120.0f, 200.0f}) {
+            if (live && look != 80.0f) continue;  // Live ignores lookahead
             Settings st = mode(live);
             st.lookaheadMs = look;
             auto firstVel = [&](double length, double gap, bool follow) {
@@ -954,8 +987,7 @@ static void testVelocityNotBorrowed() {
                     if (followed > alone + 5)
                         std::printf("  %s lookahead %.0f: soft %.0f ms note, gap %.0f ms, velocity %d alone but %d before a loud note\n",
                                     live ? "live" : "studio", look, length * 1000, gap * 1000, alone, followed);
-                    if (look <= 80.0f) CHECK(followed <= alone + 5);
-                    else PROBE(followed <= alone + 5, "long lookahead: a soft note takes the next note's velocity");
+                    CHECK(followed <= alone + 5);
                 }
             }
             // Soft onset, then a slow swell to loud over one second.
@@ -1001,6 +1033,7 @@ int main() {
     testVibratoNames();
     testSoftAttackRatesAndLookahead();
     testDoubleAttackByLookahead();
+    testReattackGuardEdges();
     testVelocityNotBorrowed();
     std::printf("%d/%d checks passed, %d known defects\n", gChecks - gFailures, gChecks, gDefects);
     return gFailures == 0 ? 0 : 1;
