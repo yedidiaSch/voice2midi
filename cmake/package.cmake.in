@@ -86,7 +86,15 @@ elseif(CMAKE_HOST_APPLE)
     # Bundles are relocatable by default: the installer would then update any
     # copy it finds on the disk instead of installing into the standard folder.
     v2m_run(pkgbuild --analyze --root "${root}" "${WORK}/${name}.plist")
-    v2m_run(plutil -replace 0.BundleIsRelocatable -bool NO "${WORK}/${name}.plist")
+    # The list is empty if pkgbuild does not see a bundle, and then there is
+    # nothing to relocate and no entry to change.
+    execute_process(COMMAND plutil -extract 0 xml1 -o - "${WORK}/${name}.plist"
+                    RESULT_VARIABLE no_bundle OUTPUT_QUIET ERROR_QUIET)
+    if(no_bundle)
+      message(STATUS "pkgbuild lists no bundle for ${name}")
+    else()
+      v2m_run(plutil -replace 0.BundleIsRelocatable -bool NO "${WORK}/${name}.plist")
+    endif()
     v2m_run(pkgbuild --root "${root}" --component-plist "${WORK}/${name}.plist" --install-location /
             --identifier "${BUNDLE_ID}.${name}.pkg" --version "${VERSION}" "${WORK}/${name}.pkg")
   endfunction()

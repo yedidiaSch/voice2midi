@@ -18,6 +18,8 @@ jobs:
   publish:
     name: draft release
     needs: build
+    # Explicit, because ci.yml has a job that is skipped here (the accuracy gate).
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

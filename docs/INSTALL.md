@@ -5,8 +5,8 @@ File names are `voice2midi-<version>-<system>`.
 
 **All builds are unsigned** (and not notarised on macOS). Your system cannot
 check who made them, so it warns you. The checksum shows that the download is
-the file on the release page, not who built it. If in doubt,
-[build from source](BUILD.md).
+the file on the release page, not who built it. If in doubt, build from source
+(`docs/BUILD.md` in the repository).
 
 ```bash
 sha256sum --ignore-missing -c SHA256SUMS.txt     # Linux
