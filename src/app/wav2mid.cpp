@@ -37,6 +37,7 @@ void usage() {
         "  --auto-tune 0|1   follow the singer's tuning when naming notes (default 0)\n"
         "  --lookahead MS    segmenter lookahead (changes latency, default 80)\n"
         "  --min-hz HZ  --max-hz HZ   pitch range (after --preset)\n"
+        "  --live            low-latency Live segmenter; MIDI times show its real delay\n"
         "  --csv FILE        dump per-frame features\n"
         "  --notes FILE      write notes as CSV: onset_s,offset_s,note,velocity\n"
         "  --quiet           do not print the note list\n"
@@ -74,6 +75,7 @@ int main(int argc, char** argv) {
         else if (a == "--max-hz") s.maxHz = std::stof(next());
         else if (a == "--notes") notesPath = next();
         else if (a == "--quiet") quiet = true;
+        else if (a == "--live") s.live = true;
         else if (a == "--csv") csvPath = next();
         else if (a == "--block") block = std::max(1, std::stoi(next()));
         else { usage(); return 1; }

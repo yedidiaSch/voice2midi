@@ -28,6 +28,8 @@ add_library(v2m_core STATIC
   src/dsp/feature_analyzer.cpp
   src/dsp/pitch_tracker.cpp
   src/midi/note_segmenter.cpp
+  src/midi/live_segmenter.cpp
+  src/engine/live_analyzer.cpp
   src/midi/expression_mapper.cpp
   src/midi/smf_writer.cpp
   src/engine/voice_to_midi.cpp
@@ -87,6 +89,9 @@ add_test(NAME dsp_tests COMMAND dsp_tests)
 add_executable(segmentation_tests tests/test_segmentation.cpp)
 target_link_libraries(segmentation_tests PRIVATE v2m_core)
 add_test(NAME segmentation_tests COMMAND segmentation_tests)
+add_executable(live_tests tests/test_live.cpp)
+target_link_libraries(live_tests PRIVATE v2m_core)
+add_test(NAME live_tests COMMAND live_tests)
 
 # ---------------- JUCE plugin ----------------
 if(V2M_BUILD_PLUGIN AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/JUCE/CMakeLists.txt)

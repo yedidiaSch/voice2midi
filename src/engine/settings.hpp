@@ -47,6 +47,9 @@ struct Settings {
     float minHz = 70.0f;
     float maxHz = 1500.0f;
     float lookaheadMs = 80.0f;
+    // Low-latency Live segmenter: notes open within tens of ms, no lookahead,
+    // no added latency (lookaheadMs is ignored). Default is the Studio segmenter.
+    bool live = false;
     RuntimeSettings rt;
 };
 

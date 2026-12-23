@@ -320,7 +320,8 @@ void usage() {
         "            --transpose N  --gate DB  --sens 0..1  --strict 0..1  --a4 HZ\n"
         "            --auto-tune 0|1     follow your own tuning when naming notes (default 0)\n"
         "            --lookahead MS    decision lookahead (default 40; lower = less delay)\n"
-        "  timing    --wait-listener   don't start until a synth is connected to our port\n"
+        "            --live            low-latency segmenter (no lookahead; --lookahead is ignored)\n"
+        "  timing    --wait-listener  don't start until a synth is connected to our port\n"
         "            --start-delay S   extra seconds to wait after the listener connects\n"
         "  level     --auto-level / --no-auto-level   automatic gain + gate (default: on for the mic)\n"
         "  record    --record-dir DIR  save input.wav, midi.csv and session.json (for analysis)\n"
@@ -371,6 +372,7 @@ int main(int argc, char** argv) {
         else if (a == "--a4") s.rt.a4Hz = std::stof(next());
         else if (a == "--auto-tune") s.rt.autoTune = next() == "1";
         else if (a == "--lookahead") s.lookaheadMs = std::stof(next());
+        else if (a == "--live") s.live = true;
         else if (a == "--seconds") seconds = std::stod(next());
         else if (a == "--record-dir") recordDir = next();
         else if (a == "--auto-level") autoLevel = 1;
