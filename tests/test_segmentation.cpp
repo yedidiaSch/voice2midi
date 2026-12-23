@@ -217,7 +217,60 @@ static void testEarlySteps() {
     }
 }
 
+// Velocity (MIDI 1..127) of a tone whose amplitude ramps linearly over `attack`
+// seconds up to `finalDb`; also checks that pressure follows the real level.
+static int swellVelocity(float finalDb, double attack) {
+    NoteSegmenter seg;
+    seg.prepare(kSr, kHop, 80.0f);
+    const RuntimeSettings rt;
+    ExprEvent out[NoteSegmenter::kMaxEventsPerFrame];
+    int velocity = -1, notes = 0;
+    float pressure = 0;
+    for (int f = 0; f < 400; ++f) {
+        const double u = (f - 20) * kHop / kSr;
+        FeatureFrame fr{};
+        fr.time = f * kHop;
+        fr.voiced = u > 0;
+        fr.levelDb = u > 0 ? finalDb + 20.0f * std::log10(static_cast<float>(std::min(1.0, u / attack))) : -90.0f;
+        fr.f0 = fr.voiced ? 261.63f : 0.0f;
+        const int n = seg.push(fr, out);
+        for (int k = 0; k < n; ++k) {
+            if (out[k].type == ExprEvent::Type::NoteOn) {
+                ++notes;
+                velocity = static_cast<int>(std::lround(1.0f + out[k].velocity * 126.0f));
+            } else if (out[k].type == ExprEvent::Type::Pressure) {
+                pressure = out[k].pressure;
+            }
+        }
+    }
+    CHECK(notes == 1);
+    CHECK(std::fabs(pressure - (finalDb - rt.dynMinDb) / (rt.dynMaxDb - rt.dynMinDb)) < 0.02f);
+    return velocity;
+}
+
+static void testSoftAttackVelocity() {
+    const float levels[] = {-35.7f, -23.7f, -11.4f};
+    int fast[3] = {};
+    for (double ms : {10.0, 30.0, 50.0, 100.0, 150.0, 200.0, 300.0}) {
+        int v[3];
+        for (int i = 0; i < 3; ++i) v[i] = swellVelocity(levels[i], ms / 1000);
+        std::printf("  attack %3.0f ms: velocity %d / %d / %d\n", ms, v[0], v[1], v[2]);
+        CHECK(v[0] > 4 && v[1] > v[0] + 10 && v[2] > v[1] + 10);
+        for (int i = 0; i < 3; ++i) {
+            if (ms == 10.0) {
+                fast[i] = v[i];
+                const RuntimeSettings rt;
+                const float full = (levels[i] - rt.velMinDb) / (rt.velMaxDb - rt.velMinDb);
+                CHECK(std::abs(v[i] - static_cast<int>(std::lround(1.0f + full * 126.0f))) <= 1);
+            }
+            CHECK(v[i] <= fast[i] + 2);
+            if (ms >= 150.0) CHECK(v[i] < fast[i]);
+        }
+    }
+}
+
 int main() {
+    testSoftAttackVelocity();
     testImmediateVibrato();
     testEarlySteps();
     testVibrato();
