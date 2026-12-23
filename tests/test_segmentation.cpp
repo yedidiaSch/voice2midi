@@ -122,10 +122,7 @@ static void testVibrato() {
                     for (int n : a.notes) std::printf(" %d", n);
                     std::printf("\n");
                 }
-                // Known limit: at +-1 st the first upswing can name the attack a
-                // semitone high, before there is enough wave to recognise.
-                CHECK(!a.notes.empty() && a.notes.size() <= (depth > 0.9 ? 2u : 1u));
-                CHECK(!a.notes.empty() && (a.notes.back() == 66 || a.notes.size() == 1));
+                CHECK(a.notes.size() == 1);
             }
         }
     }
@@ -179,7 +176,50 @@ static void testSlowScoop() {
     }
 }
 
+// Vibrato at full depth from the first instant: the attack lands on the upswing.
+static void testImmediateVibrato() {
+    int split = 0, total = 0;
+    for (double rate : {4.5, 5.5, 7.0}) {
+        for (double depth : {0.3, 0.5, 0.8}) {
+            for (double centre : {62.0, 62.3, 62.45, 45.0, 74.0}) {
+                for (double phase : {0.0, 0.5}) {
+                    const Result a = sing(RuntimeSettings{}, 1, 2.5, [&](int, double u) {
+                        return static_cast<float>(centre + depth * std::sin(2 * 3.14159265 * (rate * u + phase)));
+                    });
+                    ++total;
+                    if (a.notes.size() == 1) continue;
+                    ++split;
+                    std::printf("  %.1f Hz +-%.1f @%.2f phase %.1f:", rate, depth, centre, phase);
+                    for (int n : a.notes) std::printf(" %d", n);
+                    std::printf("\n");
+                }
+            }
+        }
+    }
+    std::printf("  immediate vibrato: %d of %d not one note\n", split, total);
+    // Known limit: 4.5 Hz around 62.30 names the attack 63 and moves to 62 before
+    // the first trough of the wave is inside the lookahead.
+    CHECK(split <= 3);
+}
+
+// A real step shortly after the attack is not mistaken for part of a wave.
+static void testEarlySteps() {
+    for (double when : {0.12, 0.18, 0.25}) {
+        for (float step : {-2.0f, -1.0f, 1.0f, 2.0f}) {
+            const Result a = sing(RuntimeSettings{}, 1, 1.0, [&](int, double u) {
+                return 66.0f + (u < when ? 0.0f : step);
+            });
+            std::printf("  step %+.0f at %.0f ms:", step, when * 1000);
+            for (int n : a.notes) std::printf(" %d", n);
+            std::printf("\n");
+            CHECK(a.notes.size() == 2 && a.notes.back() == 66 + static_cast<int>(step));
+        }
+    }
+}
+
 int main() {
+    testImmediateVibrato();
+    testEarlySteps();
     testVibrato();
     testStepsThroughVibrato();
     testSlowScoop();

@@ -44,6 +44,9 @@ constexpr float kVibMaxDrift = 0.6f;        // between successive peaks (or trou
 constexpr float kVibMargin = 0.4f;          // pitch beyond the swing by this is a step
 constexpr float kVibHoldMs = 100.0f;        // bridges one irregular cycle
 constexpr float kVibMaxStrictness = 0.75f;  // stricter settings split vibrato on purpose
+constexpr float kVibAttackMs = 300.0f;      // an attack name can still be re-read as part of a wave
+constexpr float kVibNameSlack = 0.3f;       // the name lies this close to the wave's range...
+constexpr float kVibMaxRename = 1.3f;       // ...and this close to its middle
 }  // namespace
 
 void NoteSegmenter::prepare(double sampleRate, int hop, float lookaheadMs) {
@@ -115,7 +118,15 @@ bool NoteSegmenter::vibratoCentre(std::int64_t t, float& centre) {
         if (first + 1 < count && std::fabs(turns[first + 1].v - a.v) > kVibMaxDrift) break;
         --first;
     }
-    if (count - first >= 3 && newest_ - turns[count - 1].i <= maxHalf) {
+    const bool recent = count > 0 && newest_ - turns[count - 1].i <= maxHalf;
+    // One peak and one trough: too little to call a vibrato mid-note, but enough
+    // to tell that an attack was named on one side of a wave (see push).
+    earlyLo_ = earlyHi_ = kNaN;
+    if (recent && count - first >= 2) {
+        earlyLo_ = std::min(turns[count - 2].v, turns[count - 1].v);
+        earlyHi_ = std::max(turns[count - 2].v, turns[count - 1].v);
+    }
+    if (recent && count - first >= 3) {
         float sum = 0, low = turns[first].v, high = low;
         for (int k = first + 1; k < count; ++k) {
             sum += 0.5f * (turns[k - 1].v + turns[k].v);
@@ -311,6 +322,8 @@ void NoteSegmenter::startNote(std::int64_t t, ExprEvent* out, int& n, bool legat
     if (!legato || std::lround(vibCentre_ - tuningOffset()) != newNote) vibUntil_ = -1;
     inNote_ = true;
     note_ = newNote;
+    ref_ = static_cast<float>(newNote);
+    attacked_ = !legato;
     noteStart_ = t;
 }
 
@@ -435,15 +448,27 @@ int NoteSegmenter::push(const FeatureFrame& f, ExprEvent* out) {
             // Note decisions are made on the singer's grid; bends stay on real pitch.
             const float off = tuningOffset();
             const bool retrigger = rt_.legato == LegatoMode::Retrigger;
-            const float dist = std::fabs(med - (retrigger ? off : 0.0f) - static_cast<float>(note_));
             const int target = static_cast<int>(std::lround(med - off));
             const float bendLimit = static_cast<float>(rt_.mode == OutputMode::Mpe ? rt_.mpeBendRange : rt_.monoBendRange) - 0.5f;
             bool change = false;
             float centre = 0;
-            if (retrigger && strict < kVibMaxStrictness && vibratoCentre(t, centre)) {
+            const bool vibrato = retrigger && strict < kVibMaxStrictness && vibratoCentre(t, centre);
+            // An attack can land anywhere on a vibrato wave, so the first name may be
+            // a semitone off. A second note would be worse: keep the note (bend carries
+            // the true pitch) and judge later changes from the centre of the wave.
+            if (retrigger && strict < kVibMaxStrictness && attacked_ && age <= frames(kVibAttackMs) &&
+                !std::isnan(earlyLo_)) {
+                const float name = static_cast<float>(note_) + off;
+                const float mid = 0.5f * (earlyLo_ + earlyHi_);
+                if (name > earlyLo_ - kVibNameSlack && name < earlyHi_ + kVibNameSlack &&
+                    std::fabs(mid - name) <= kVibMaxRename)
+                    ref_ = mid - off;
+            }
+            const float dist = std::fabs(med - (retrigger ? off + ref_ : static_cast<float>(note_)));
+            if (vibrato) {
                 // Inside a vibrato only the centre of the wave names notes.
                 const int settled = static_cast<int>(std::lround(centre - off));
-                if (settled != note_ && std::fabs(centre - off - static_cast<float>(note_)) > 0.5f + hysteresis) {
+                if (settled != note_ && std::fabs(centre - off - ref_) > 0.5f + hysteresis) {
                     startNote(t, out, n, true, note_, settled);
                     return n;
                 }

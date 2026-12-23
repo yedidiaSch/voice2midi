@@ -83,6 +83,12 @@ private:
     // Last detected vibrato, trusted until frame vibUntil_.
     float vibCentre_ = 0, vibLo_ = 0, vibHi_ = 0;
     std::int64_t vibUntil_ = -1;
+    // Range of the latest peak/trough pair, NaN if the pitch is not turning.
+    float earlyLo_ = 0, earlyHi_ = 0;
+    // The pitch (on the singer's grid) the sounding note stands for: note_, except
+    // when the attack turned out to be one side of a vibrato.
+    float ref_ = 0;
+    bool attacked_ = false;  // note_ was named from an attack, not a legato step
 };
 
 }  // namespace tone
