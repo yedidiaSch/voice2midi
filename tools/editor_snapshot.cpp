@@ -128,6 +128,54 @@ void checkProcessor() {
     }
 }
 
+// Interrupts a held note by switching mode or bypassing; nothing may stay on.
+void checkNoStuckNotes(int startMode, bool bypass) {
+    Voice2MidiProcessor p;
+    setParam(p, "live", static_cast<float>(startMode));
+    p.prepareToPlay(kRate, kBlock);
+    juce::AudioBuffer<float> buffer(2, kBlock);
+    juce::MidiBuffer midi;
+    int sounding[16][128] = {};
+    int ons = 0, sample = 0;
+    auto run = [&](int blocks, bool sung, bool bypassed) {
+        for (int b = 0; b < blocks; ++b) {
+            for (int i = 0; i < kBlock; ++i, ++sample) {
+                const auto ph = juce::MathConstants<double>::twoPi * 220.0 * sample / kRate;
+                const float x = sung ? static_cast<float>(0.3 * std::sin(ph) + 0.1 * std::sin(2 * ph)) : 0.0f;
+                buffer.setSample(0, i, x);
+                buffer.setSample(1, i, x);
+            }
+            if (bypassed) p.processBlockBypassed(buffer, midi);
+            else p.processBlock(buffer, midi);
+            for (const auto meta : midi) {
+                const auto m = meta.getMessage();
+                if (m.isNoteOn()) ++ons, sounding[m.getChannel() - 1][m.getNoteNumber()] = 1;
+                if (m.isNoteOff()) sounding[m.getChannel() - 1][m.getNoteNumber()] = 0;
+            }
+        }
+    };
+    auto held = [&] {
+        int n = 0;
+        for (auto& ch : sounding)
+            for (int s : ch) n += s;
+        return n;
+    };
+    const juce::String what = juce::String(startMode ? "Live" : "Studio") + (bypass ? " bypass" : " mode switch") + " mid-note";
+    run(100, true, false);
+    check(held() == 1, what + ": a note is sounding first");
+    if (bypass) {
+        run(2, true, true);
+        check(held() == 0, what + " ends the note (note-ons " + juce::String(ons) + ")");
+        run(100, true, false);
+        check(held() == 1, what + ": notes resume afterwards");
+    } else {
+        setParam(p, "live", static_cast<float>(1 - startMode));
+        pump();
+        run(2, false, false);
+        check(held() == 0, what + " ends the note (note-ons " + juce::String(ons) + ")");
+    }
+}
+
 void save(juce::Component& c, const juce::File& file) {
     const auto image = c.createComponentSnapshot(c.getLocalBounds());
     file.deleteFile();
@@ -179,6 +227,8 @@ int main(int argc, char** argv) {
         return 2;
     }
     checkProcessor();
+    for (int mode = 0; mode < 2; ++mode)
+        for (bool bypass : {false, true}) checkNoStuckNotes(mode, bypass);
     snapshots(folder);
     std::cout << failures << " failure(s)" << std::endl;
     return failures == 0 ? 0 : 1;

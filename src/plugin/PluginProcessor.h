@@ -14,6 +14,9 @@ public:
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override;
     void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
     using AudioProcessor::processBlock;
+    // Bypass ends the sounding notes and passes the audio with the reported latency.
+    void processBlockBypassed(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    using AudioProcessor::processBlockBypassed;
 
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
@@ -44,6 +47,7 @@ private:
     // posting a message from processBlock is not real-time safe.
     void timerCallback() override;
     void reconfigure();
+    void passThrough(juce::AudioBuffer<float>&, bool audible);
 
     juce::AudioProcessorValueTreeState apvts_;
     tone::Voice2Midi engine_;
@@ -51,6 +55,7 @@ private:
     int lastPreset_ = -1;
     float lastLookahead_ = -1;
     bool lastLive_ = false;
+    bool bypassed_ = false;
     double sampleRate_ = 0;
     int maxBlock_ = 0;
 
