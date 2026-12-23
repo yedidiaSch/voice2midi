@@ -6,8 +6,10 @@
 
 #include "core/ring_buffer.hpp"
 #include "dsp/feature_analyzer.hpp"
+#include "engine/live_analyzer.hpp"
 #include "engine/settings.hpp"
 #include "midi/expression_mapper.hpp"
+#include "midi/live_segmenter.hpp"
 #include "midi/midi_event.hpp"
 #include "midi/note_segmenter.hpp"
 
@@ -43,6 +45,8 @@ public:
 
 private:
     void handleEvents(const ExprEvent* ev, int n);
+    template <class Analyzer, class Segmenter>
+    void analyse(Analyzer& analyzer, Segmenter& segmenter, const float* in, int n);
 
     double sr_ = 48000;
     Settings settings_;
@@ -53,6 +57,8 @@ private:
 
     FeatureAnalyzer analyzer_;
     NoteSegmenter segmenter_;
+    LiveAnalyzer liveAnalyzer_;   // used instead of the two above when settings_.live
+    LiveSegmenter liveSegmenter_;
     ExpressionMapper mapper_;
     MidiEventQueue queue_;
     SpscRingBuffer<TracePoint> trace_;

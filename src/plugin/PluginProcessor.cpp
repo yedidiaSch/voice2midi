@@ -23,9 +23,10 @@ Voice2MidiProcessor::Voice2MidiProcessor()
     // Standalone: the input is usually a mic next to speakers, so don't echo it.
     if (wrapperType == wrapperType_Standalone)
         if (auto* p = apvts_.getParameter("monitor")) p->setValueNotifyingHost(0.0f);
+    startTimerHz(20);
 }
 
-Voice2MidiProcessor::~Voice2MidiProcessor() { cancelPendingUpdate(); }
+Voice2MidiProcessor::~Voice2MidiProcessor() { stopTimer(); }
 
 juce::AudioProcessorValueTreeState::ParameterLayout Voice2MidiProcessor::createLayout() {
     using namespace juce;
@@ -60,6 +61,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout Voice2MidiProcessor::createL
     l.add(std::make_unique<AudioParameterBool>(ParameterID{"sendTimbre", 1}, "Send Timbre (CC74)", true));
     l.add(std::make_unique<AudioParameterFloat>(ParameterID{"lookahead", 1}, "Lookahead", NormalisableRange<float>(40.f, 200.f, 1.f), 80.f, ms));
     l.add(std::make_unique<AudioParameterBool>(ParameterID{"monitor", 1}, "Pass Audio Through", true));
+    // Added after 0.1.0 (version hint 2). Sessions saved without it load the default, Studio.
+    l.add(std::make_unique<AudioParameterChoice>(ParameterID{"live", 2}, "Timing Mode", StringArray{"Studio", "Live"}, 0));
     return l;
 }
 
@@ -69,6 +72,7 @@ tone::Settings Voice2MidiProcessor::structuralFromParams() const {
     s.minHz = tone::kPresets[p].minHz;
     s.maxHz = tone::kPresets[p].maxHz;
     s.lookaheadMs = pf(apvts_, "lookahead");
+    s.live = pf(apvts_, "live") > 0.5f;
     s.rt = runtimeFromParams();
     return s;
 }
@@ -105,6 +109,7 @@ void Voice2MidiProcessor::reconfigure() {
     lastRt_ = s.rt;
     lastPreset_ = static_cast<int>(pf(apvts_, "preset"));
     lastLookahead_ = s.lookaheadMs;
+    lastLive_ = s.live;
     const int L = engine_.latencySamples();
     delay_.setSize(getTotalNumOutputChannels(), L + 1);
     delay_.clear();
@@ -119,8 +124,12 @@ void Voice2MidiProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) 
     reconfigure();
 }
 
-void Voice2MidiProcessor::handleAsyncUpdate() {
+void Voice2MidiProcessor::timerCallback() {
     if (sampleRate_ <= 0) return;
+    const bool live = pf(apvts_, "live") > 0.5f;
+    // Live ignores Lookahead, so editing it there must not cut the sounding note.
+    const bool lookaheadChanged = !live && std::abs(pf(apvts_, "lookahead") - lastLookahead_) > 0.5f;
+    if (static_cast<int>(pf(apvts_, "preset")) == lastPreset_ && live == lastLive_ && !lookaheadChanged) return;
     suspendProcessing(true);  // waits for the audio callback to finish
     reconfigure();
     suspendProcessing(false);
@@ -136,11 +145,8 @@ bool Voice2MidiProcessor::isBusesLayoutSupported(const BusesLayout& layouts) con
 void Voice2MidiProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi) {
     juce::ScopedNoDenormals noDenormals;
     midi.clear();
+    bypassed_ = false;
 
-    // Latency-changing edits are applied off the audio thread.
-    if (static_cast<int>(pf(apvts_, "preset")) != lastPreset_ || std::abs(pf(apvts_, "lookahead") - lastLookahead_) > 0.5f) {
-        triggerAsyncUpdate();
-    }
     const auto rt = runtimeFromParams();
     if (!(rt == lastRt_)) {
         lastRt_ = rt;
@@ -166,8 +172,32 @@ void Voice2MidiProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
         engine_.process(m, len, sink);
     }
 
-    // Audio pass-through, delayed by the reported latency so it stays aligned.
-    const bool monitor = pf(apvts_, "monitor") > 0.5f;
+    passThrough(buffer, pf(apvts_, "monitor") > 0.5f);
+}
+
+void Voice2MidiProcessor::processBlockBypassed(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi) {
+    juce::ScopedNoDenormals noDenormals;
+    midi.clear();
+    if (!bypassed_) {
+        bypassed_ = true;
+        engine_.reset();  // queues the note-offs; real-time safe
+    }
+    BufferSink sink;
+    sink.out = &midi;
+    const int n = buffer.getNumSamples();
+    for (int start = 0; start < n; start += maxBlock_) {
+        const int len = std::min(maxBlock_, n - start);
+        mono_.clear(0, 0, len);  // silence: nothing new starts
+        sink.base = start;
+        engine_.process(mono_.getReadPointer(0), len, sink);
+    }
+    passThrough(buffer, true);
+}
+
+// Audio pass-through, delayed by the reported latency so it stays aligned.
+void Voice2MidiProcessor::passThrough(juce::AudioBuffer<float>& buffer, bool audible) {
+    const int numIn = getTotalNumInputChannels(), numOut = getTotalNumOutputChannels();
+    const int n = buffer.getNumSamples();
     const int dlen = delay_.getNumSamples();
     // Descending order: an output fed from a lower input channel reads it
     // before that channel is overwritten in place.
@@ -178,10 +208,10 @@ void Voice2MidiProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
         int pos = delayPos_;
         for (int i = 0; i < n; ++i) {
             const float x = numIn > 0 ? src[i] : 0.0f;
-            const float y = d[pos];
-            d[pos] = x;
+            d[pos] = x;  // write first: a ring of L+1 then delays by exactly L, also L = 0
             if (++pos == dlen) pos = 0;
-            io[i] = monitor ? y : 0.0f;
+            const float y = d[pos];
+            io[i] = audible ? y : 0.0f;
         }
     }
     delayPos_ = dlen > 0 ? (delayPos_ + n) % dlen : 0;

@@ -54,7 +54,54 @@ max(50 ms, 20% of the note).
 | annotator agreement | Annotator 2 scored against annotator 1: a practical ceiling |
 
 Offline runs apply latency compensation, so onset error measures timing
-precision, not latency. Latency is reported separately.
+precision, not latency. Latency is reported separately. `-p live=1`
+(`wav2mid --live`, where the build has it) has no compensation: its note times
+include the real detection delay, so do not compare its onset error with offline
+runs. `-p auto-tune=0|1` also needs a build that has the flag.
+
+`by singer tuning` splits the note score by how far a file's reference pitches
+sit from equal temperament (circular mean; off grid above 20 cents).
+
+## Expression fidelity
+
+Note scores say where notes start, not what you hear. These read the `.mid` file.
+
+| Metric | Meaning |
+|---|---|
+| cents median / p90 | Absolute error between note + pitch bend (bend range from RPN 0) and the sung f0 (vocadito `Annotations/F0`), over voiced frames that have a sounding note |
+| coverage | Share of voiced time with a sounding note. Read it with the cents: silence has no pitch error |
+| pressure r (`dyn_corr`) | Correlation of channel pressure (CC11 in mono) with the audio level in dB over sounding frames; median over files |
+| velocity r (`vel_corr`) | Correlation of note velocity with the peak level in the first 60 ms of the note; median over files with 5+ notes |
+
+The level is the first channel's RMS in 30 ms windows every 10 ms. Correlation
+shows that dynamics rise and fall with the voice, not that the range is right: a
+compressed but proportional curve still scores high.
+
+vocadito, defaults: median 5.99 cents, p90 27.55, coverage 96.6%, pressure r
+0.905, velocity r 0.969. Strictness 1 gives almost the same pitch and dynamics
+(p90 27.6, r 0.905 / 0.958) although it detects 47% more notes.
+
+## Regression gate (CI)
+
+```bash
+tools/v2m_eval.py run --set vocadito --wav2mid BASE_BUILD/wav2mid --out base.json
+tools/v2m_eval.py run --set vocadito --wav2mid NEW_BUILD/wav2mid --out new.json
+tools/v2m_eval.py gate base.json new.json
+```
+
+Exit code 0: passed. 1: regression. 2: cannot compare (unreadable file, or a
+different split or file list). Allowed loss against the baseline:
+
+| Key | Allowed loss |
+|---|---|
+| cents median / p90 | 1 / 3 cents |
+| coverage | 0.01 |
+| pressure r / velocity r | 0.02 / 0.05 |
+| F onset+pitch | 0.02 |
+| count error (session sets) | 2 |
+
+The tolerances are judgement calls (`GATE_RULES` in the script), not measured
+noise. Unit tests: `python3 -m unittest tests/test_v2m_eval.py`.
 
 ## Results
 

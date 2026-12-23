@@ -4,7 +4,7 @@
 
 #include "engine/voice_to_midi.hpp"
 
-class Voice2MidiProcessor : public juce::AudioProcessor, private juce::AsyncUpdater {
+class Voice2MidiProcessor : public juce::AudioProcessor, private juce::Timer {
 public:
     Voice2MidiProcessor();
     ~Voice2MidiProcessor() override;
@@ -14,6 +14,9 @@ public:
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override;
     void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
     using AudioProcessor::processBlock;
+    // Bypass ends the sounding notes and passes the audio with the reported latency.
+    void processBlockBypassed(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    using AudioProcessor::processBlockBypassed;
 
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
@@ -40,14 +43,19 @@ private:
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
     tone::Settings structuralFromParams() const;
     tone::RuntimeSettings runtimeFromParams() const;
-    void handleAsyncUpdate() override;  // re-prepare after a latency-changing edit
+    // Message thread: re-prepares after a latency-changing edit. Polled, because
+    // posting a message from processBlock is not real-time safe.
+    void timerCallback() override;
     void reconfigure();
+    void passThrough(juce::AudioBuffer<float>&, bool audible);
 
     juce::AudioProcessorValueTreeState apvts_;
     tone::Voice2Midi engine_;
     tone::RuntimeSettings lastRt_;
     int lastPreset_ = -1;
     float lastLookahead_ = -1;
+    bool lastLive_ = false;
+    bool bypassed_ = false;
     double sampleRate_ = 0;
     int maxBlock_ = 0;
 

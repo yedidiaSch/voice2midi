@@ -22,6 +22,10 @@ struct RuntimeSettings {
     // new note. 0 = loose (vibrato, drift and slides stay one note, carried by pitch
     // bend), 1 = strict (a new note on every clear semitone step).
     float strictness = 0.5f;
+    // Automatic tuning reference: learn how far the singer sits from the a4Hz grid
+    // and choose note numbers relative to that. Pitch bend is unaffected, so note +
+    // bend is still the pitch that was sung.
+    bool autoTune = false;
 
     float velMinDb = -40.0f, velMaxDb = -6.0f, velCurve = 1.0f;
     float dynMinDb = -50.0f, dynMaxDb = -6.0f;
@@ -43,6 +47,9 @@ struct Settings {
     float minHz = 70.0f;
     float maxHz = 1500.0f;
     float lookaheadMs = 80.0f;
+    // Low-latency Live segmenter: notes open within tens of ms, no lookahead,
+    // no added latency (lookaheadMs is ignored). Default is the Studio segmenter.
+    bool live = false;
     RuntimeSettings rt;
 };
 

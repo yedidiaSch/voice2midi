@@ -65,6 +65,21 @@ PARAMS = {
     "preset": "--preset", "mode": "--mode", "legato": "--legato", "gate": "--gate",
     "sens": "--sens", "strict": "--strict", "min-note": "--min-note", "gap": "--gap", "lookahead": "--lookahead",
     "min-hz": "--min-hz", "max-hz": "--max-hz", "a4": "--a4", "block": "--block",
+    "auto-tune": "--auto-tune", "live": "--live",
+}
+# Parameters that are switches: live=1 appends the flag, live=0 leaves it out.
+SWITCHES = {"live"}
+
+# A file is "off grid" when its reference notes sit this far from equal temperament.
+OFF_GRID_CENTS = 20.0
+ENV_HOP = 0.01      # s, step of the loudness envelope and of the dynamics comparison
+
+# gate: fidelity/note key -> (+1 if higher is better, -1 if lower is better, allowed loss).
+GATE_RULES = {
+    "fidelity": {"cents_median": (-1, 1.0), "cents_p90": (-1, 3.0), "coverage": (1, 0.01),
+                 "dyn_corr": (1, 0.02), "vel_corr": (1, 0.05)},
+    "notes": {"f_onset_pitch": (1, 0.02)},
+    "counts": {"abs_count_error": (-1, 2)},
 }
 # Scoring is on the note sequence, so default to plain retriggered notes.
 DEFAULT_PARAMS = {"mode": "mpe", "legato": "retrigger"}
@@ -253,12 +268,224 @@ def load_sets(names):
     return items
 
 
+# --------------------------------------------------------------------------- MIDI
+def parse_midi(data):
+    """Standard MIDI file -> [(time_s, status, data1, data2)], channel messages only, in time order."""
+    if data[:4] != b"MThd":
+        raise ValueError("not a MIDI file")
+    hlen, _, ntracks, division = struct.unpack(">IHHH", data[4:14])
+    if division & 0x8000:
+        raise ValueError("SMPTE time division is not supported")
+    pos = 8 + hlen
+
+    def vlq(i):
+        v = 0
+        while True:
+            v = (v << 7) | (data[i] & 0x7F)
+            i += 1
+            if not data[i - 1] & 0x80:
+                return v, i
+
+    events, tempos = [], [(0, 500000)]
+    for _ in range(ntracks):
+        if data[pos:pos + 4] != b"MTrk":
+            raise ValueError("missing track chunk")
+        end = pos + 8 + struct.unpack(">I", data[pos + 4:pos + 8])[0]
+        i, tick, status = pos + 8, 0, 0
+        while i < end:
+            delta, i = vlq(i)
+            tick += delta
+            if data[i] == 0xFF:
+                kind = data[i + 1]
+                n, i = vlq(i + 2)
+                if kind == 0x51:
+                    tempos.append((tick, int.from_bytes(data[i:i + n], "big")))
+                i += n
+                continue
+            if data[i] in (0xF0, 0xF7):
+                n, i = vlq(i + 1)
+                i += n
+                continue
+            if data[i] & 0x80:
+                status = data[i]
+                i += 1
+            if not status:
+                raise ValueError("data byte without a status")
+            size = 1 if status & 0xF0 in (0xC0, 0xD0) else 2
+            events.append((tick, status, data[i], data[i + 1] if size == 2 else 0))
+            i += size
+        pos = end
+    events.sort(key=lambda e: e[0])  # stable: keeps the order of simultaneous events
+    tempos.sort(key=lambda t: t[0])
+    out, k, last_tick, now, tempo = [], 0, 0, 0.0, 500000
+    for tick, status, d1, d2 in events:
+        while k < len(tempos) and tempos[k][0] <= tick:
+            now += (tempos[k][0] - last_tick) * tempo / 1e6 / division
+            last_tick, tempo = tempos[k]
+            k += 1
+        out.append((now + (tick - last_tick) * tempo / 1e6 / division, status, d1, d2))
+    return out
+
+
+def sample_midi(events, times):
+    """What a synth would be playing at each of the ascending times: None, or
+    (pitch in MIDI semitones including bend, dynamics 0..127 or None). With
+    overlapping notes, the latest one. Bend range comes from RPN 0 (default 2)."""
+    ch = [dict(bend=0, range=2.0, rpn=[127, 127], dyn=None) for _ in range(16)]
+    on, out, k = [], [], 0
+    for t in times:
+        while k < len(events) and events[k][0] <= t + 1e-9:
+            _, status, d1, d2 = events[k]
+            k += 1
+            kind, c = status & 0xF0, status & 0x0F
+            s = ch[c]
+            if kind == 0x90 and d2 > 0:
+                on.append((c, d1))
+            elif kind in (0x80, 0x90):
+                if (c, d1) in on:
+                    on.remove((c, d1))
+            elif kind == 0xE0:
+                s["bend"] = (d1 | d2 << 7) - 8192
+            elif kind == 0xD0:
+                s["dyn"] = d1
+            elif kind == 0xB0:
+                if d1 == 101:
+                    s["rpn"][0] = d2
+                elif d1 == 100:
+                    s["rpn"][1] = d2
+                elif d1 == 6 and s["rpn"] == [0, 0]:
+                    s["range"] = float(d2)
+                elif d1 == 11:
+                    s["dyn"] = d2
+        if on:
+            c, note = on[-1]
+            out.append((note + ch[c]["bend"] / 8192.0 * ch[c]["range"], ch[c]["dyn"]))
+        else:
+            out.append(None)
+    return out
+
+
+# --------------------------------------------------------------------------- fidelity
+def read_f0(path):
+    """vocadito f0 annotation: time_s,Hz with 0 = unvoiced."""
+    out = []
+    with open(path) as f:
+        for row in csv.reader(f):
+            if len(row) >= 2 and row[0].strip():
+                out.append((float(row[0]), float(row[1])))
+    return out
+
+
+def f0_path(item):
+    if item.get("f0"):
+        return item["f0"]
+    stem = os.path.splitext(os.path.basename(item["wav"]))[0]
+    p = os.path.join(os.path.dirname(os.path.dirname(item["wav"])), "Annotations", "F0", stem + "_f0.csv")
+    return p if os.path.exists(p) else None
+
+
+def pitch_fidelity(f0, events):
+    """Error in cents between the sung f0 and note + bend, on voiced frames."""
+    voiced = [(t, hz) for t, hz in f0 if hz > 0]
+    heard = sample_midi(events, [t for t, _ in voiced])
+    err = [100.0 * abs(h[0] - hz_to_midi(hz)) for (_, hz), h in zip(voiced, heard) if h]
+    return dict(voiced=len(voiced), covered=len(err), cents=err)
+
+
+def loudness_envelope(path):
+    """Level in dB of the first channel, 30 ms windows every ENV_HOP."""
+    fmt, data = read_riff(path)
+    tag, channels, sr = struct.unpack("<HHI", fmt[:8])
+    bits = struct.unpack("<H", fmt[14:16])[0]
+    if tag == 0xFFFE:
+        tag = struct.unpack("<H", fmt[24:26])[0]
+    width = bits // 8
+    data = data[:len(data) - len(data) % (width * channels)]
+    if (tag, bits) in ((3, 32), (1, 16), (1, 32)):
+        x = array.array("f" if tag == 3 else "h" if bits == 16 else "i")
+        x.frombytes(data)
+        full = 1.0 if tag == 3 else float(1 << (bits - 1))
+        x = x[::channels]
+    elif (tag, bits) == (1, 24):
+        x = [int.from_bytes(data[i:i + 3], "little", signed=True) for i in range(0, len(data), 3 * channels)]
+        full = float(1 << 23)
+    else:
+        raise ValueError(f"unsupported WAV format {tag}/{bits} bit: {path}")
+    hop = max(1, int(round(ENV_HOP * sr)))
+    power = [sum(v * v for v in x[i:i + hop]) for i in range(0, len(x), hop)]
+    out = []
+    for i in range(len(power)):
+        w = power[max(0, i - 1):i + 2]
+        out.append(10 * math.log10(max(1e-12, sum(w) / (len(w) * hop) / full ** 2)))
+    return out
+
+
+def pearson(a, b):
+    if len(a) < 3:
+        return None
+    ma, mb = sum(a) / len(a), sum(b) / len(b)
+    va = sum((x - ma) ** 2 for x in a)
+    vb = sum((y - mb) ** 2 for y in b)
+    if va <= 1e-12 or vb <= 1e-12:
+        return 0.0  # a flat line follows nothing
+    return sum((x - ma) * (y - mb) for x, y in zip(a, b)) / math.sqrt(va * vb)
+
+
+def dynamics_fidelity(env, events):
+    """Correlation of the MIDI dynamics with the audio loudness: pressure (or CC11)
+    over sounding frames, and velocity against the level at each onset."""
+    heard = sample_midi(events, [(i + 0.5) * ENV_HOP for i in range(len(env))])
+    pairs = [(h[1], level) for h, level in zip(heard, env) if h and h[1] is not None]
+    onsets = []
+    for t, status, _, vel in events:
+        if status & 0xF0 == 0x90 and vel > 0:
+            i = int(t / ENV_HOP)
+            window = env[i:i + 6]
+            if window:
+                onsets.append((vel, max(window)))
+    return dict(dyn_corr=pearson([p[0] for p in pairs], [p[1] for p in pairs]),
+                vel_corr=pearson([o[0] for o in onsets], [o[1] for o in onsets]) if len(onsets) >= 5 else None)
+
+
+def aggregate_fidelity(rows):
+    """Cents are pooled over all voiced frames; correlations are the median file."""
+    out = {}
+    voiced = sum(r.get("voiced", 0) for r in rows)
+    if voiced:
+        err = [x for r in rows for x in r.get("cents", [])]
+        out.update(cents_median=round(pct(err, 0.5), 2) if err else None,
+                   cents_p90=round(pct(err, 0.9), 2) if err else None,
+                   coverage=round(sum(r.get("covered", 0) for r in rows) / voiced, 4))
+    for key in ("dyn_corr", "vel_corr"):
+        vals = [r[key] for r in rows if r.get(key) is not None]
+        if vals:
+            out[key] = round(statistics.median(vals), 4)
+    return out
+
+
+def tuning_offset(ref):
+    """Circular mean distance (cents, -50..50) of the reference pitches from the grid."""
+    s = sum(math.sin(2 * math.pi * n[2]) for n in ref)
+    c = sum(math.cos(2 * math.pi * n[2]) for n in ref)
+    return 100.0 * math.atan2(s, c) / (2 * math.pi)
+
+
 # --------------------------------------------------------------------------- engine
+def engine_args(params):
+    args = []
+    for k, v in params.items():
+        if k not in SWITCHES:
+            args += [PARAMS[k], str(v)]
+        elif str(v).lower() not in ("0", "false", "off"):
+            args.append(PARAMS[k])
+    return args
+
+
 def run_engine(wav2mid, wav, params):
+    """Returns (notes, latency_ms, MIDI events)."""
     with tempfile.TemporaryDirectory(prefix="v2m-eval-") as td:
         cmd = [wav2mid, wav, os.path.join(td, "o.mid"), "--quiet", "--notes", os.path.join(td, "n.csv")]
-        for k, v in params.items():
-            cmd += [PARAMS[k], str(v)]
+        cmd += engine_args(params)
         p = subprocess.run(cmd, capture_output=True, text=True)
         if p.returncode != 0:
             raise RuntimeError(f"wav2mid failed on {wav}: {p.stderr.strip() or p.stdout.strip()}")
@@ -268,7 +495,9 @@ def run_engine(wav2mid, wav, params):
             for r in csv.DictReader(f):
                 notes.append([float(r["onset_s"]), float(r["offset_s"]), float(r["note"])])
         notes.sort()
-        return notes, (float(m.group(2)) if m else None)
+        with open(os.path.join(td, "o.mid"), "rb") as f:
+            events = parse_midi(f.read())
+        return notes, (float(m.group(2)) if m else None), events
 
 
 # --------------------------------------------------------------------------- metrics
@@ -386,9 +615,15 @@ def evaluate(items, params, wav2mid, jobs, with_ceiling=True):
 
     def one(it):
         # Per-set defaults (e.g. a session's gate) < parameters given on the command line.
-        est, lat = run_engine(wav2mid, it["wav"], dict(DEFAULT_PARAMS, **it.get("set_params", {}), **params))
+        est, lat, midi = run_engine(wav2mid, it["wav"], dict(DEFAULT_PARAMS, **it.get("set_params", {}), **params))
         row = dict(id=it["id"], set=it["set"], kind=it["kind"], split=it.get("split"), latency_ms=lat)
+        if with_ceiling:  # a sweep ranks by notes only, so skip the slower fidelity work there
+            f0 = f0_path(it)
+            if f0:
+                row.update(pitch_fidelity(read_f0(f0), midi))
+            row.update(dynamics_fidelity(loudness_envelope(it["wav"]), midi))
         if it["kind"] == "notes":
+            row["tuning_cents"] = round(tuning_offset(it["ref"]), 1)
             row.update(score_notes(it["ref"], est))
             if with_ceiling and it.get("ref_alt"):
                 row["ceiling"] = score_notes(it["ref"], it["ref_alt"])
@@ -416,6 +651,14 @@ def evaluate(items, params, wav2mid, jobs, with_ceiling=True):
                                                 if k in ("f_onset_pitch", "f_with_offset", "f_onset_only")}
         if cr:
             entry["counts"] = aggregate_counts(cr)
+        if nr:
+            groups = {"in_tune": [r for r in nr if abs(r["tuning_cents"]) <= OFF_GRID_CENTS],
+                      "off_grid": [r for r in nr if abs(r["tuning_cents"]) > OFF_GRID_CENTS]}
+            entry["by_tuning"] = {g: dict(files=len(v), f_onset_pitch=aggregate(v)["f_onset_pitch"])
+                                  for g, v in groups.items() if v}
+        fidelity = aggregate_fidelity(rs)
+        if fidelity:
+            entry["fidelity"] = fidelity
         summary["sets"][name] = entry
     summary["objective"] = objective(summary)
     return summary, rows
@@ -473,6 +716,16 @@ def print_summary(summary, title=""):
             c = e["counts"]
             det = "  ".join(f"{k} {v}" for k, v in c["detail"].items())
             print(f"  [{name}] exercises exact {c['exact']}/{c['exercises']}, count error {c['abs_count_error']}:  {det}")
+        if "by_tuning" in e:
+            print("    by singer tuning: " + "   ".join(
+                f"{g} {v['files']} files F {v['f_onset_pitch']:.3f}" for g, v in e["by_tuning"].items()))
+        if "fidelity" in e:
+            f = e["fidelity"]
+            if "coverage" in f:
+                print(f"    [{name}] pitch follows voice: median {f['cents_median']} cents, p90 {f['cents_p90']} cents, "
+                      f"covers {100 * f['coverage']:.1f}% of voiced time")
+            print(f"    [{name}] dynamics follow loudness (median file r): pressure {f.get('dyn_corr')}, "
+                  f"velocity {f.get('vel_corr')}")
 
 
 def save(doc, out):
@@ -503,7 +756,8 @@ def cmd_run(a):
                 print(f"    {r['id']:<16} ref {r['n_ref']:>3} est {r['n_est']:>3}  F {f:.3f}  split {r['split']}")
     out = a.out or os.path.join(RESULTS, datetime.datetime.now().strftime("run-%Y%m%d-%H%M%S.json"))
     save(dict(kind="run", split=a.split, git=git_rev(), summary=summary,
-              rows=[{k: v for k, v in r.items() if k not in ("onset_err", "pitch_err", "ceiling")} for r in rows]), out)
+              rows=[{k: v for k, v in r.items() if k not in ("onset_err", "pitch_err", "ceiling", "cents")}
+                    for r in rows]), out)
 
 
 def cmd_sweep(a):
@@ -553,7 +807,56 @@ def cmd_compare(a):
         if "counts" in e0 or "counts" in e1:
             print(f"  count error {e0.get('counts', {}).get('abs_count_error')} -> "
                   f"{e1.get('counts', {}).get('abs_count_error')}")
+        for k in GATE_RULES["fidelity"]:
+            v0, v1 = e0.get("fidelity", {}).get(k), e1.get("fidelity", {}).get(k)
+            if v0 is not None or v1 is not None:
+                print(f"  {k:<22} {str(v0):>10} -> {str(v1):<10}")
     print(f"objective {sums[0]['objective']} -> {sums[1]['objective']}")
+
+
+def gate_check(base, new):
+    """Compare two saved runs. Returns (report lines, regressions); raises
+    ValueError when they cannot be compared."""
+    for doc in (base, new):
+        if not isinstance(doc, dict) or doc.get("kind") != "run":
+            raise ValueError("both files must be saved by `run`")
+    if base.get("split") != new.get("split"):
+        raise ValueError(f"different splits: {base.get('split')} and {new.get('split')}")
+    ids = [sorted(r["id"] for r in d["rows"]) for d in (base, new)]
+    if ids[0] != ids[1]:
+        raise ValueError("the runs did not score the same files")
+    lines, bad, checked = [], [], 0
+    for name, e0 in base["summary"]["sets"].items():
+        e1 = new["summary"]["sets"].get(name, {})
+        for group, rules in GATE_RULES.items():
+            for key, (sign, tol) in rules.items():
+                v0, v1 = e0.get(group, {}).get(key), e1.get(group, {}).get(key)
+                if v0 is None:
+                    continue
+                checked += 1
+                ok = v1 is not None and sign * (v0 - v1) <= tol + 1e-9
+                line = f"{'ok  ' if ok else 'FAIL'} [{name}] {key:<16} {v0} -> {v1} (allowed loss {tol})"
+                lines.append(line)
+                if not ok:
+                    bad.append(line)
+    if not checked:
+        raise ValueError("the baseline has nothing to check")
+    return lines, bad
+
+
+def cmd_gate(a):
+    try:
+        docs = []
+        for p in (a.baseline, a.run):
+            with open(p) as f:
+                docs.append(json.load(f))
+        lines, bad = gate_check(*docs)
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        print(f"gate: cannot compare: {e}", file=sys.stderr)
+        return 2
+    print("\n".join(lines))
+    print(f"gate: {len(bad)} regression(s)" if bad else "gate: passed")
+    return 1 if bad else 0
 
 
 def main():
@@ -585,8 +888,14 @@ def main():
     p.add_argument("a")
     p.add_argument("b")
 
+    p = sub.add_parser("gate", help="fail (exit 1) if a run is worse than a baseline; exit 2 if not comparable")
+    p.add_argument("baseline")
+    p.add_argument("run")
+
     a = ap.parse_args()
-    if a.cmd == "prepare":
+    if a.cmd == "gate":
+        sys.exit(cmd_gate(a))
+    elif a.cmd == "prepare":
         (prepare_vocadito if a.source == "vocadito" else prepare_session)(a.path, **({"name": a.name} if a.source == "session" else {}))
     elif a.cmd == "run":
         cmd_run(a)

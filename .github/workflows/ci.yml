@@ -1,0 +1,212 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PLUGINVAL_VERSION: v1.0.3
+  PLUGINVAL_STRICTNESS: "5"
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux
+            os: ubuntu-24.04
+            cmake_args: ""
+          - name: windows
+            os: windows-2022
+            cmake_args: -A x64
+          - name: macos
+            os: macos-15
+            cmake_args: -DCMAKE_OSX_ARCHITECTURES=arm64;x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+
+      # CMake only warns when JUCE is missing, which would silently skip the plugin.
+      - name: Check JUCE is present
+        shell: bash
+        run: test -f third_party/JUCE/CMakeLists.txt
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake pkg-config libasound2-dev libfreetype-dev \
+            libfontconfig1-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev \
+            libxcomposite-dev libxext-dev libgl-dev xvfb
+
+      - name: Configure
+        shell: bash
+        env:
+          CMAKE_ARGS: ${{ matrix.cmake_args }}
+        run: |
+          read -ra extra <<< "$CMAKE_ARGS"
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DV2M_COPY_PLUGIN=OFF "${extra[@]}"
+
+      - name: Build
+        run: cmake --build build --config Release --parallel 4
+
+      - name: ctest
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Python unit tests
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          if compgen -G 'tests/test_*.py' > /dev/null; then
+            python3 -m unittest discover -s tests -p 'test_*.py'
+          else
+            echo "no Python tests"
+          fi
+
+      - name: Download pluginval
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux)   asset=pluginval_Linux.zip ;;
+            macOS)   asset=pluginval_macOS.zip ;;
+            Windows) asset=pluginval_Windows.zip ;;
+          esac
+          mkdir pluginval-bin
+          curl -fsSL --retry 3 -o pluginval.zip \
+            "https://github.com/Tracktion/pluginval/releases/download/$PLUGINVAL_VERSION/$asset"
+          # Git Bash on the Windows runner has no unzip.
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z x -y -opluginval-bin pluginval.zip > /dev/null
+          else
+            unzip -q pluginval.zip -d pluginval-bin
+          fi
+
+      - name: pluginval VST3
+        shell: bash
+        run: |
+          plugin="$PWD/build/Voice2Midi_artefacts/Release/VST3/Voice2Midi.vst3"
+          run=()
+          case "$RUNNER_OS" in
+            Linux)   bin=pluginval-bin/pluginval; run=(xvfb-run -a) ;;
+            macOS)   bin=pluginval-bin/pluginval.app/Contents/MacOS/pluginval ;;
+            Windows) bin=pluginval-bin/pluginval.exe; plugin="$(cygpath -w "$plugin")" ;;
+          esac
+          ${run[@]+"${run[@]}"} "$bin" --strictness-level "$PLUGINVAL_STRICTNESS" --validate-in-process \
+            --output-dir pluginval-logs --validate "$plugin"
+
+      - name: pluginval AU
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          dest="$HOME/Library/Audio/Plug-Ins/Components"
+          mkdir -p "$dest"
+          cp -R build/Voice2Midi_artefacts/Release/AU/Voice2Midi.component "$dest/"
+          killall -9 AudioComponentRegistrar 2>/dev/null || true
+          pluginval-bin/pluginval.app/Contents/MacOS/pluginval --strictness-level "$PLUGINVAL_STRICTNESS" \
+            --validate-in-process --output-dir pluginval-logs --validate "$dest/Voice2Midi.component"
+
+      - name: Upload pluginval logs
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: pluginval-logs-${{ matrix.name }}
+          path: pluginval-logs
+          if-no-files-found: ignore
+
+      - name: Collect binaries
+        shell: bash
+        run: |
+          mkdir dist
+          cp LICENSE dist/
+          for d in VST3 AU Standalone; do
+            if [ -d "build/Voice2Midi_artefacts/Release/$d" ]; then
+              cp -R "build/Voice2Midi_artefacts/Release/$d" dist/
+            fi
+          done
+          for t in wav2mid tone_detector v2m_live; do
+            for f in "build/$t" "build/Release/$t.exe"; do
+              if [ -f "$f" ]; then cp "$f" dist/; fi
+            done
+          done
+          # A tarball keeps executable bits and bundle layout, which artifact upload drops.
+          if [ "$RUNNER_OS" != Windows ]; then
+            tar -czf "voice2midi-$RUNNER_OS.tar.gz" -C dist .
+          fi
+
+      - name: Upload (Linux, macOS)
+        if: runner.os != 'Windows'
+        uses: actions/upload-artifact@v6
+        with:
+          name: voice2midi-${{ matrix.name }}
+          path: voice2midi-*.tar.gz
+          if-no-files-found: error
+
+      - name: Upload (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v6
+        with:
+          name: voice2midi-${{ matrix.name }}
+          path: dist
+          if-no-files-found: error
+
+  # Compares pitch, dynamics and note accuracy on real singing between the PR and
+  # its base commit. Both builds are scored by the PR's copy of v2m_eval.py, so the
+  # baseline has the same metrics.
+  accuracy:
+    name: accuracy gate
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+
+      - name: Cache vocadito
+        uses: actions/cache@v5
+        with:
+          path: eval-data/downloads
+          key: vocadito-zenodo-5578807-v1
+
+      - name: Prepare vocadito (CC BY 4.0)
+        run: |
+          mkdir -p eval-data/downloads eval-data/vocadito-raw
+          if [ ! -f eval-data/downloads/vocadito.zip ]; then
+            curl -fsSL --retry 3 -o eval-data/downloads/vocadito.part \
+              https://zenodo.org/api/records/5578807/files/vocadito.zip/content
+            mv eval-data/downloads/vocadito.part eval-data/downloads/vocadito.zip
+          fi
+          unzip -q eval-data/downloads/vocadito.zip -d eval-data/vocadito-raw -x '__MACOSX/*'
+          python3 tools/v2m_eval.py prepare vocadito eval-data/vocadito-raw
+
+      - name: Build wav2mid (base and PR)
+        run: |
+          for pair in "base build-base" ". build-new"; do
+            read -r src out <<< "$pair"
+            cmake -S "$src" -B "$out" -DCMAKE_BUILD_TYPE=Release -DV2M_BUILD_PLUGIN=OFF
+            cmake --build "$out" --target wav2mid --parallel 4
+          done
+
+      - name: Gate
+        run: |
+          python3 tools/v2m_eval.py run --set vocadito --wav2mid build-base/wav2mid --out base.json
+          python3 tools/v2m_eval.py run --set vocadito --wav2mid build-new/wav2mid --out new.json
+          python3 tools/v2m_eval.py gate base.json new.json
