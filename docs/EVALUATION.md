@@ -1,0 +1,98 @@
+# Evaluation on real singing
+
+`tools/v2m_eval.py` runs the offline engine (`wav2mid --notes`) on labelled
+recordings, compares its notes with reference notes, and sweeps engine
+parameters. It uses the Python standard library only.
+
+## Data
+
+Everything lives in `eval-data/`, which is not in git.
+
+| Set | What | Labels | Use |
+|---|---|---|---|
+| `vocadito` | 40 solo a cappella excerpts, 29 singers, 7 languages ([Zenodo 5578807](https://zenodo.org/records/5578807), CC BY 4.0) | Note onset, offset and pitch from two annotators | Main score |
+| `my-voice-YYYY-MM-DD` | One `tools/vocal_test.py` session: sustain, staccato, scale, vibrato, crescendo, dynamics | Expected note count per exercise | Sanity check on my own voice |
+
+Get vocadito:
+
+```bash
+mkdir -p eval-data/downloads && cd eval-data/downloads
+curl -L -o vocadito.zip https://zenodo.org/api/records/5578807/files/vocadito.zip/content
+mkdir -p ../vocadito-raw && cd ../vocadito-raw && unzip ../downloads/vocadito.zip && rm -rf __MACOSX
+cd ../.. && tools/v2m_eval.py prepare vocadito eval-data/vocadito-raw
+```
+
+Add a vocal-test session:
+
+```bash
+tools/v2m_eval.py prepare session build/vocal-test/<timestamp> --name my-voice-<date>
+```
+
+Raw mic takes are usually far below the engine's gate. `prepare session` applies
+one gain to the whole session (peak to -6 dBFS, at most +50 dB), and sets the gate
+from the room noise in the "silence" exercise (95th percentile + 8 dB, between
+-60 and -30 dB). This is the same idea as the auto-level in `tools/vocal_test.py`.
+
+## Splits
+
+vocadito is split by singer, so no singer is in both halves: `tune` (25 tracks)
+for sweeps, `check` (15 tracks) to confirm a change. Session sets are in both.
+
+## Metrics
+
+Standard note-transcription matching, as in mir_eval: maximum bipartite matching,
+onset within 50 ms, pitch within 50 cents, and for "with offset" the offset within
+max(50 ms, 20% of the note).
+
+| Metric | Meaning |
+|---|---|
+| F onset+pitch | Main score |
+| F onset only | Segmentation quality, ignoring pitch |
+| split rate | Share of reference notes with 2+ detected onsets inside them |
+| missed rate | Share of reference notes with no detected onset inside |
+| spurious/min | Detected notes that overlap no reference note |
+| annotator agreement | Annotator 2 scored against annotator 1: a practical ceiling |
+
+Offline runs apply latency compensation, so onset error measures timing
+precision, not latency. Latency is reported separately.
+
+## Results
+
+2026-12-23, Voice preset, MPE, Retrigger, lookahead 80 ms (latency 98 ms).
+
+| | Before | After | Annotators |
+|---|---|---|---|
+| vocadito F onset+pitch | 0.454 | **0.507** | 0.728 |
+| precision / recall | 0.389 / 0.546 | 0.518 / 0.497 | |
+| detected notes per reference note | 1.40 | 0.96 | |
+| split rate | 38% | **15%** | |
+| spurious notes per minute | 5.5 | 2.2 | |
+| held-out singers (`check`) F | 0.407 | 0.457 | 0.705 |
+| my voice: count error (7 exercises) | 47 | 15 | |
+| my voice: vibrato (expect 1) | 28 | 8 | |
+
+The change: Retrigger legato decisions used the median pitch of the next 60 ms
+only. Vibrato swings across a semitone boundary within that window, and many
+singers hold a note 30-40 cents off the equal-tempered grid. Now the median also
+reaches 60 ms back inside the note (`kCenterPastMs`), and a step must pass the
+boundary by 0.35 semitone instead of 0.15 (`kLegatoHysteresis`). A 100 ms window
+kills more vibrato splits (my vibrato: 3 notes) but lowers F to 0.473.
+
+Sensitivity, minimum note and gap barely move the score: the splits came from
+legato decisions, not from onsets (Glide mode, which never retriggers on pitch,
+has a 0.4% split rate).
+
+## What is still wrong
+
+1. **Recall fell** (0.55 to 0.50). Some real short steps are now missed. A
+   vibrato detector (4-7 Hz oscillation in the pitch) could use the wide window
+   only during vibrato.
+2. **Tuning offset.** My voice sits about 40 cents sharp of the grid, right on the
+   F#/G boundary. Setting A4 to 450 Hz cuts my vibrato to 1-5 notes. A per-singer
+   reference that the engine learns from the first seconds of singing would fix
+   this without a setting.
+3. **Scoops at the attack.** Notes that slide in from above (dynamics exercise:
+   45 to 42.5 over 200 ms) start on the wrong note and then retrigger.
+4. **Offsets** are weak (F with offset 0.35 against 0.62 for the annotators).
+5. **Count labels are weak.** Only 7 exercises of one session. More sessions, or
+   my own takes with note labels, would make the "my voice" number trustworthy.

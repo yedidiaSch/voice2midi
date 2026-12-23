@@ -282,11 +282,23 @@ third_party/ JUCE (git submodule, pinned to 8.0.15)
   - MPE and Mono message structure
   - identical output for block sizes from 1 to 4096
 
+### Accuracy on real singing
+
+`tools/v2m_eval.py` scores the engine on labelled recordings and sweeps its parameters.
+See [docs/EVALUATION.md](docs/EVALUATION.md) for the method, the data and current numbers.
+
+```bash
+tools/v2m_eval.py prepare vocadito eval-data/vocadito-raw   # public dataset, CC BY 4.0
+tools/v2m_eval.py run                                       # score all sets
+tools/v2m_eval.py sweep -g sens=0.3,0.5 -g gap=40,70        # tune on the tuning split
+```
+
 ---
 
 ## Roadmap
 
-- [ ] Tune the settings on real vocal and clarinet recordings, with an offline scoring harness
+- [x] Offline scoring harness on real singing (`tools/v2m_eval.py`)
+- [ ] Tune on clarinet recordings and more of my own voice
 - [ ] Breath and consonant onset detection (spectral flux)
 - [ ] Custom editor UI and a user preset system
 - [ ] FFT-based YIN difference function (lower CPU)

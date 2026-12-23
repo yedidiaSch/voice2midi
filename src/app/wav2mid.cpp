@@ -32,8 +32,12 @@ void usage() {
         "  --preset N        0 Voice, 1 Clarinet, 2 Sax/Low, 3 Flute/High, 4 Wide\n"
         "  --mode mpe|mono   (default mpe)\n"
         "  --legato retrigger|glide\n"
-        "  --gate DB  --sens 0..1  --min-note MS  --transpose N  --a4 HZ\n"
+        "  --gate DB  --sens 0..1  --min-note MS  --gap MS  --transpose N  --a4 HZ\n"
+        "  --lookahead MS    segmenter lookahead (changes latency, default 80)\n"
+        "  --min-hz HZ  --max-hz HZ   pitch range (after --preset)\n"
         "  --csv FILE        dump per-frame features\n"
+        "  --notes FILE      write notes as CSV: onset_s,offset_s,note,velocity\n"
+        "  --quiet           do not print the note list\n"
         "  --block N         processing block size (default 512)");
 }
 }  // namespace
@@ -42,7 +46,8 @@ int main(int argc, char** argv) {
     using namespace tone;
     if (argc < 3) { usage(); return 1; }
     const std::string inPath = argv[1], outPath = argv[2];
-    std::string csvPath;
+    std::string csvPath, notesPath;
+    bool quiet = false;
     Settings s;
     int block = 512;
     for (int i = 3; i < argc; ++i) {
@@ -59,6 +64,12 @@ int main(int argc, char** argv) {
         else if (a == "--min-note") s.rt.minNoteMs = std::stof(next());
         else if (a == "--transpose") s.rt.transpose = std::stoi(next());
         else if (a == "--a4") s.rt.a4Hz = std::stof(next());
+        else if (a == "--gap") s.rt.gapMs = std::stof(next());
+        else if (a == "--lookahead") s.lookaheadMs = std::stof(next());
+        else if (a == "--min-hz") s.minHz = std::stof(next());
+        else if (a == "--max-hz") s.maxHz = std::stof(next());
+        else if (a == "--notes") notesPath = next();
+        else if (a == "--quiet") quiet = true;
         else if (a == "--csv") csvPath = next();
         else if (a == "--block") block = std::max(1, std::stoi(next()));
         else { usage(); return 1; }
@@ -90,24 +101,36 @@ int main(int argc, char** argv) {
     // Human-readable note list.
     NoteNamer namer;
     namer.a4Hz = s.rt.a4Hz;
-    struct Open { int note; std::int64_t t; int vel; };
+    // Notes are paired by (channel, note number): MPE puts each note on its own channel.
+    struct Open { int ch; int note; std::int64_t t; int vel; };
     std::vector<Open> open;
+    FILE* nf = nullptr;
+    if (!notesPath.empty()) {
+        nf = std::fopen(notesPath.c_str(), "w");
+        if (!nf) { std::fprintf(stderr, "cannot write %s\n", notesPath.c_str()); return 2; }
+        std::fprintf(nf, "onset_s,offset_s,note,velocity\n");
+    }
     int notes = 0;
-    std::printf("%-9s %-6s %-5s %s\n", "start(s)", "note", "vel", "dur(ms)");
+    if (!quiet) std::printf("%-9s %-6s %-5s %s\n", "start(s)", "note", "vel", "dur(ms)");
     for (const auto& e : sink.events) {
-        const int st = e.bytes[0] & 0xF0;
-        if (st == 0x90 && e.bytes[2] > 0) open.push_back({e.bytes[1], e.time, e.bytes[2]});
+        const int st = e.bytes[0] & 0xF0, ch = e.bytes[0] & 0x0F;
+        if (st == 0x90 && e.bytes[2] > 0) open.push_back({ch, e.bytes[1], e.time, e.bytes[2]});
         else if (st == 0x80 || (st == 0x90 && e.bytes[2] == 0)) {
             for (auto it = open.begin(); it != open.end(); ++it) {
-                if (it->note != e.bytes[1]) continue;
-                std::printf("%-9.3f %-6s %-5d %.0f\n", static_cast<double>(it->t) / sr, namer.name(it->note).c_str(), it->vel,
-                            static_cast<double>(e.time - it->t) / sr * 1000.0);
+                if (it->ch != ch || it->note != e.bytes[1]) continue;
+                if (!quiet)
+                    std::printf("%-9.3f %-6s %-5d %.0f\n", static_cast<double>(it->t) / sr, namer.name(it->note).c_str(),
+                                it->vel, static_cast<double>(e.time - it->t) / sr * 1000.0);
+                if (nf)
+                    std::fprintf(nf, "%.6f,%.6f,%d,%d\n", static_cast<double>(it->t) / sr, static_cast<double>(e.time) / sr,
+                                 it->note, it->vel);
                 ++notes;
                 open.erase(it);
                 break;
             }
         }
     }
+    if (nf) std::fclose(nf);
     std::printf("\n%d notes, %zu MIDI events, latency %d samples (%.1f ms), wrote %s\n", notes, sink.events.size(), L,
                 L / sr * 1000.0, outPath.c_str());
 
