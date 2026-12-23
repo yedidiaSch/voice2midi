@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 
 namespace tone {
 
@@ -36,8 +37,11 @@ void Voice2Midi::reset() {
         liveAnalyzer_.reset();
         liveSegmenter_.reset();
     }
-    mapper_.reset();
+    // Notes still sounding (prepare() or reset() mid-note) get their note-off at
+    // the start of the next block.
     queue_.clear();
+    mapper_.allNotesOff(0, queue_);
+    mapper_.reset();
     inputPos_ = 0;
     needSetup_ = true;
     curNote_ = -1;
@@ -60,10 +64,13 @@ template <class Analyzer, class Segmenter>
 void Voice2Midi::analyse(Analyzer& analyzer, Segmenter& segmenter, const float* in, int n) {
     ExprEvent events[Segmenter::kMaxEventsPerFrame];
     FeatureFrame frame;
+    float clean[256];
     int i = 0;
     while (i < n) {
-        const int m = std::min(n - i, analyzer.samplesUntilHop());
-        const bool ready = analyzer.push(in + i, m, frame);
+        const int m = std::min({n - i, analyzer.samplesUntilHop(), static_cast<int>(std::size(clean))});
+        // NaN, Inf or absurdly large samples would stay in the DC blocker for good.
+        for (int j = 0; j < m; ++j) clean[j] = std::fabs(in[i + j]) <= 1e6f ? in[i + j] : 0.0f;
+        const bool ready = analyzer.push(clean, m, frame);
         i += m;
         inputPos_ += m;
         if (!ready) continue;
