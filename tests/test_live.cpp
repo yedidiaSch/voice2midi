@@ -138,6 +138,27 @@ static void testVelocityAndRelease() {
     CHECK(vel.size() == 3 && vel[0] < vel[1] && vel[1] < vel[2]);
 }
 
+// Soft (80 ms) attacks reach note-on before their peak; velocity must still
+// follow how loud the note becomes.
+static void testSoftAttackVelocity() {
+    std::vector<int> vel;
+    for (float db : {-30.0f, -18.0f, -6.0f}) {
+        std::vector<Point> c = {{0.1, 62, -120}};
+        for (int k = 1; k <= 16; ++k)  // linear amplitude ramp
+            c.push_back({0.1 + 0.005 * k, 62, db + static_cast<float>(20 * std::log10(k / 16.0))});
+        c.push_back({0.5, 62, db});
+        c.push_back({0.51, 62, -120});
+        const auto ns = notes(run(synth(c)));
+        CHECK(ns.size() == 1);
+        if (ns.size() == 1) vel.push_back(ns[0].vel);
+    }
+    CHECK(vel.size() == 3);
+    if (vel.size() != 3) return;
+    std::printf("  80 ms attack velocities: %d %d %d\n", vel[0], vel[1], vel[2]);
+    CHECK(vel[0] < vel[1] && vel[1] < vel[2]);
+    CHECK(vel[1] >= 22 && vel[2] >= 65);  // 28 and 72 measured; about 13 and 59 without extrapolation
+}
+
 static void testSequences() {
     auto ns = notes(run(synth({{0.1, 60, -120}, {0.11, 60, -10}, {0.5, 60, -10}, {0.52, 62, -10}, {0.9, 62, -10},
                                {0.92, 64, -10}, {1.3, 64, -10}, {1.31, 64, -120}})));
@@ -299,6 +320,7 @@ int main() {
     testEngineRecovery();
     testAttackDelay();
     testVelocityAndRelease();
+    testSoftAttackVelocity();
     testSequences();
     testVibratoIsBend();
     testScoopCorrectedByBend();

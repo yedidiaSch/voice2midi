@@ -21,6 +21,8 @@ constexpr float kSettleMs = 40.0f;
 constexpr float kSettleSpan = 0.6f;
 constexpr float kMaxUnconfirmedJump = 4.0f;
 constexpr float kJumpConfirmMs = 40.0f;
+constexpr float kRiseGain = 1.0f;          // velocity extrapolation of a rising attack
+constexpr float kRiseCapDb = 5.0f;
 constexpr float kRiseWindowMs = 30.0f;
 constexpr float kReopenMs = 8.0f;
 constexpr float kTailMs = 500.0f;          // after a note-off
@@ -97,6 +99,17 @@ float LiveSegmenter::minLevel(int len) const {
     float m = 0.0f;
     for (std::int64_t i = std::max<std::int64_t>(0, newest_ - len + 1); i <= newest_; ++i) m = std::min(m, levelAt(i));
     return m;
+}
+
+// The note-on goes out before a soft attack has reached its peak, so a level
+// that is still rising is extrapolated. A finished (hard) attack has no rise.
+float LiveSegmenter::attackLevel() const {
+    const int w = frames(kVelocityMs);
+    const float now = maxLevel(w);
+    float before = -120.0f;
+    for (std::int64_t i = std::max<std::int64_t>(0, newest_ - 2 * w + 1); i <= newest_ - w; ++i)
+        before = std::max(before, levelAt(i));
+    return now + kRiseGain * std::clamp(now - before, 0.0f, kRiseCapDb);
 }
 
 float LiveSegmenter::mapRange(float db, float lo, float hi) const {
@@ -181,7 +194,7 @@ int LiveSegmenter::push(const FeatureFrame& f, ExprEvent* out) {
             // Start the envelopes at the attack's level instead of ramping from zero.
             pressEma_ = press;
             timbreEma_ = tim;
-            noteOn(static_cast<int>(std::lround(sm)), maxLevel(frames(kVelocityMs)), sm, out, n);
+            noteOn(static_cast<int>(std::lround(sm)), attackLevel(), sm, out, n);
         }
         return n;
     }

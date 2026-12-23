@@ -41,6 +41,7 @@ private:
     bool settled(int len) const;                     // pitch nearly still over len frames
     float maxLevel(int len) const;
     float minLevel(int len) const;
+    float attackLevel() const;                       // velocity level at a note-on
     float mapRange(float db, float lo, float hi) const;
     int framesToOpen(const FeatureFrame& f) const;   // stable estimates needed for a note-on
     void noteOn(int note, float velDb, float pitch, ExprEvent* out, int& n);
