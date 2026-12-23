@@ -31,15 +31,26 @@ constexpr float kTuneMaxTrend = 0.25f;      // semitones between the halves
 constexpr float kTuneMemoryMs = 4000.0f;    // of stable singing
 constexpr float kTuneMinEvidenceMs = 400.0f;
 constexpr float kTuneSlewPerSec = 0.25f;    // semitones per second
-// Scoop: a rise this large across the lookahead means the attack has not landed.
-constexpr float kScoopRise = 0.45f;
+// Scoop: a rise this large across the lookahead means the attack has not landed;
+// while it is still climbing, the note-on waits up to kScoopMaxWaitMs.
+constexpr float kScoopRise = 0.25f;
+constexpr float kScoopClimb = 0.07f;        // semitones per 15 ms
+constexpr float kScoopMaxWaitMs = 50.0f;
+// Vibrato: the pitch turns back and forth every half cycle of a 4-8 Hz wave.
+constexpr float kVibWindowMs = 500.0f;      // history searched for turning points
+constexpr float kVibMinHalfMs = 55.0f, kVibMaxHalfMs = 135.0f;
+constexpr float kVibMinSwing = 0.35f, kVibMaxSwing = 3.0f;  // peak to trough, semitones
+constexpr float kVibMaxDrift = 0.6f;        // between successive peaks (or troughs)
+constexpr float kVibMargin = 0.4f;          // pitch beyond the swing by this is a step
+constexpr float kVibHoldMs = 100.0f;        // bridges one irregular cycle
+constexpr float kVibMaxStrictness = 0.75f;  // stricter settings split vibrato on purpose
 }  // namespace
 
 void NoteSegmenter::prepare(double sampleRate, int hop, float lookaheadMs) {
     sr_ = sampleRate;
     hop_ = hop;
     K_ = std::max(8, frames(lookaheadMs));
-    const int past = frames(std::max(kTuneWindowMs, kCenterPastMaxMs)) + 4;
+    const int past = frames(std::max({kTuneWindowMs, kCenterPastMaxMs, kVibWindowMs})) + 4;
     ring_.assign(static_cast<std::size_t>(K_ + past + 8), Stored{FeatureFrame{}, kNaN});
     scratch_.assign(ring_.size(), 0.0f);
     reset();
@@ -54,6 +65,76 @@ void NoteSegmenter::reset() {
     pressEma_ = timbreEma_ = 0;
     tuneRe_ = tuneIm_ = tuneWeight_ = offset_ = 0;
     tuneFrames_ = 0;
+    waitStart_ = -1;
+    vibUntil_ = -1;
+}
+
+// Is the pitch around frame t a vibrato? Finds the turning points of the recent
+// pitch (past frames plus the lookahead) and asks that the last three or four be
+// spaced like a 4-8 Hz wave with steady peaks and troughs. centre is the middle
+// of that wave: the note being sung.
+bool NoteSegmenter::vibratoCentre(std::int64_t t, float& centre) {
+    struct Turn { std::int64_t i; float v; };
+    Turn turns[4];  // the latest ones, oldest first
+    int count = 0;
+    const int maxGap = frames(rt_.gapMs);
+    int gap = 0, dir = 0;
+    Turn hi{0, kNaN}, lo{0, kNaN};
+    auto add = [&](Turn x) {
+        if (count == 4) { std::copy(turns + 1, turns + 4, turns); --count; }
+        turns[count++] = x;
+    };
+    for (std::int64_t i = std::max<std::int64_t>(0, newest_ - frames(kVibWindowMs)); i <= newest_; ++i) {
+        const float m = smoothMidi(i);
+        if (std::isnan(m)) {
+            if (++gap > maxGap) { count = 0; dir = 0; hi.v = lo.v = kNaN; }
+            continue;
+        }
+        gap = 0;
+        if (std::isnan(hi.v)) { hi = lo = {i, m}; continue; }
+        if (m > hi.v) hi = {i, m};
+        if (m < lo.v) lo = {i, m};
+        if (dir >= 0 && hi.v - m >= kVibMinSwing) {  // turned down: hi was a peak
+            if (dir > 0) add(hi);
+            dir = -1;
+            lo = {i, m};
+        } else if (dir <= 0 && m - lo.v >= kVibMinSwing) {  // turned up: lo was a trough
+            if (dir < 0) add(lo);
+            dir = 1;
+            hi = {i, m};
+        }
+    }
+
+    const int minHalf = frames(kVibMinHalfMs), maxHalf = frames(kVibMaxHalfMs);
+    int first = count - 1;  // oldest turn that still belongs to the wave
+    while (first > 0) {
+        const Turn &a = turns[first - 1], &b = turns[first];
+        const auto half = b.i - a.i;
+        const float swing = std::fabs(b.v - a.v);
+        if (half < minHalf || half > maxHalf || swing > kVibMaxSwing) break;
+        if (first + 1 < count && std::fabs(turns[first + 1].v - a.v) > kVibMaxDrift) break;
+        --first;
+    }
+    if (count - first >= 3 && newest_ - turns[count - 1].i <= maxHalf) {
+        float sum = 0, low = turns[first].v, high = low;
+        for (int k = first + 1; k < count; ++k) {
+            sum += 0.5f * (turns[k - 1].v + turns[k].v);
+            low = std::min(low, turns[k].v);
+            high = std::max(high, turns[k].v);
+        }
+        vibCentre_ = sum / static_cast<float>(count - 1 - first);
+        vibLo_ = low;
+        vibHi_ = high;
+        vibUntil_ = t + frames(kVibHoldMs);
+    }
+    if (t > vibUntil_) return false;
+    // A step leaves the range the wave has been covering.
+    for (std::int64_t i = t; i <= newest_; ++i) {
+        const float m = smoothMidi(i);
+        if (!std::isnan(m) && (m < vibLo_ - kVibMargin || m > vibHi_ + kVibMargin)) return false;
+    }
+    centre = vibCentre_;
+    return true;
 }
 
 void NoteSegmenter::updateTuning() {
@@ -100,7 +181,11 @@ float NoteSegmenter::attackPitch(std::int64_t t) {
     const float late = medianSmooth(c, newest_);
     if (late - early > kScoopRise && late > pitch) {  // false if either is NaN
         const float before = medianSmooth(c - tail, c);
-        pitch = late + (late - before > 0.25f ? 0.25f : 0.0f);
+        const float climb = late - before;
+        pitch = late + (climb > 0.25f ? 0.25f : 0.0f);
+        // Worth waiting for only if another 60 ms of this climb would rename it.
+        climbing_ = climb > kScoopClimb &&
+                    std::lround(pitch - tuningOffset()) != std::lround(pitch + 4.0f * climb - tuningOffset());
     }
     return pitch;
 }
@@ -185,14 +270,25 @@ void NoteSegmenter::startNote(std::int64_t t, ExprEvent* out, int& n, bool legat
     int newNote = knownNote;
     if (newNote < 0) {
         // Attack from silence / re-articulation.
+        climbing_ = false;
         const float pitch = attackPitch(t);
         if (std::isnan(pitch)) return;
+        // Mid-scoop into a new phrase: give the voice a moment to land. Not for
+        // re-attacks inside a phrase, where a late note-on would leave a hole.
+        const bool waiting = waitStart_ >= 0 && t - waitStart_ <= frames(kScoopMaxWaitMs);
+        if (climbing_ && (waiting || countActive(t - frames(100.0f), t - frames(20.0f), rt_.gateDb) == 0)) {
+            if (!waiting) waitStart_ = t;
+            if (t - waitStart_ < frames(kScoopMaxWaitMs)) return;
+        }
+        waitStart_ = -1;
         newNote = static_cast<int>(std::lround(pitch - tuningOffset()));
     }
     if (legato && newNote == oldNote) return;  // settled back on the same note
     const float v = std::pow(mapRange(maxLevel(t, t + frames(30.0f)), rt_.velMinDb, rt_.velMaxDb),
                              std::max(0.1f, rt_.velCurve));
-    const float sm = smoothMidi(t);
+    // YIN may still be unvoiced on the attack frame: take the first pitch after it.
+    float sm = smoothMidi(t);
+    for (std::int64_t i = t + 1; std::isnan(sm) && i <= newest_; ++i) sm = smoothMidi(i);
     lastBend_ = std::isnan(sm) ? 0.0f : sm - static_cast<float>(newNote);
 
     ExprEvent on;
@@ -211,6 +307,8 @@ void NoteSegmenter::startNote(std::int64_t t, ExprEvent* out, int& n, bool legat
         off.note = oldNote + rt_.transpose;
         out[n++] = off;
     }
+    // A new attack, or a step the held wave does not explain, ends its trust.
+    if (!legato || std::lround(vibCentre_ - tuningOffset()) != newNote) vibUntil_ = -1;
     inNote_ = true;
     note_ = newNote;
     noteStart_ = t;
@@ -341,7 +439,15 @@ int NoteSegmenter::push(const FeatureFrame& f, ExprEvent* out) {
             const int target = static_cast<int>(std::lround(med - off));
             const float bendLimit = static_cast<float>(rt_.mode == OutputMode::Mpe ? rt_.mpeBendRange : rt_.monoBendRange) - 0.5f;
             bool change = false;
-            if (rt_.legato == LegatoMode::Retrigger) {
+            float centre = 0;
+            if (retrigger && strict < kVibMaxStrictness && vibratoCentre(t, centre)) {
+                // Inside a vibrato only the centre of the wave names notes.
+                const int settled = static_cast<int>(std::lround(centre - off));
+                if (settled != note_ && std::fabs(centre - off - static_cast<float>(note_)) > 0.5f + hysteresis) {
+                    startNote(t, out, n, true, note_, settled);
+                    return n;
+                }
+            } else if (retrigger) {
                 if (target != note_ && dist > 0.5f + hysteresis) {
                     int onTarget = 0, total = 0;
                     for (std::int64_t i = t; i <= t + minNoteF; ++i) {
