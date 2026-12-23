@@ -89,7 +89,12 @@ jobs:
           mkdir pluginval-bin
           curl -fsSL --retry 3 -o pluginval.zip \
             "https://github.com/Tracktion/pluginval/releases/download/$PLUGINVAL_VERSION/$asset"
-          unzip -q pluginval.zip -d pluginval-bin
+          # Git Bash on the Windows runner has no unzip.
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z x -y -opluginval-bin pluginval.zip > /dev/null
+          else
+            unzip -q pluginval.zip -d pluginval-bin
+          fi
 
       - name: pluginval VST3
         shell: bash
